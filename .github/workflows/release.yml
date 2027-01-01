@@ -1,135 +1,143 @@
 name: release
+run-name: "Pi • ${{ inputs.operation }} • ${{ github.ref_name }}"
 
 on:
   workflow_dispatch:
     inputs:
+      operation:
+        description: "Check stable releases, inspect a build or save a draft"
+        type: choice
+        options:
+          - Check upstream
+          - Verify build
+          - Create draft
+        default: Check upstream
+        required: true
       build_run_id:
-        description: "ID of successful build run (leave empty = latest on main)"
-        required: false
-      draft:
-        description: "Create as draft?"
-        type: boolean
-        default: true
+        description: "Build run ID (blank selects the latest at this pi-stable commit)"
+        type: string
+      tested_sha256:
+        description: "Create draft only — SHA-256 of the tested AppImage"
+        type: string
+
+permissions:
+  actions: read
+  contents: read
 
 jobs:
-  create_release:
+  verify:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      actions: write
-
+    outputs:
+      build: ${{ steps.source.outputs.build }}
+      artifact: ${{ steps.source.outputs.artifact }}
+      version: ${{ steps.source.outputs.version }}
+      digest: ${{ steps.image.outputs.digest }}
+      helper: ${{ steps.image.outputs.helper }}
     steps:
-      - name: Pick build run ID
-        id: pick
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
+      - name: Use the fork's stable branch
         run: |
-          if [[ -z "${{ github.event.inputs.build_run_id }}" ]]; then
-            RUN=$(gh run list --repo "$REPO" \
-                               --workflow build.yml \
-                               -b main \
-                               -s success \
-                               -L 1 \
-                               --json databaseId \
-                               -q '.[0].databaseId')
-          else
-            RUN="${{ github.event.inputs.build_run_id }}"
-          fi
-          if [[ -z "$RUN" ]]; then
-            echo "::error::No suitable build run found."
+          [[ "$GITHUB_REPOSITORY" == "annanm/LIVI" && "$GITHUB_REF" == "refs/heads/pi-stable" ]] || {
+            echo "::error::Select pi-stable on annanm/LIVI."
             exit 1
-          fi
-          echo "run_id=$RUN" >> "$GITHUB_OUTPUT"
-
-      - name: Get commit SHA
-        id: sha
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: |
-          SHA=$(gh run view "${{ steps.pick.outputs.run_id }}" \
-                 --repo "$REPO" \
-                 --json headSha \
-                 -q .headSha)
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          }
 
       - uses: actions/checkout@v7
         with:
-          ref: ${{ steps.sha.outputs.sha }}
-          fetch-depth: 1
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - name: Read version
-        id: ver
-        run: |
-          VERSION=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' native/Cargo.toml)
-          [[ -n "$VERSION" ]] || { echo "::error::No version in native/Cargo.toml"; exit 1; }
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Get release date (Europe/Berlin)
-        id: rel_date
-        run: |
-          echo "date=$(TZ=Europe/Berlin date +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
-
-      - name: Ensure release tag does not already exist
+      - name: Check the source and selected operation
+        id: source
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: |
-          VERSION="${{ steps.ver.outputs.version }}"
-          TAG="v${VERSION}"
+          GH_TOKEN: ${{ github.token }}
+          OPERATION: ${{ inputs.operation }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+        run: python3 -IB scripts/ci/pi_release.py source
 
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            echo "::error::Release with tag $TAG already exists."
-            exit 1
-          fi
-
-      - name: Download artifacts
+      - name: Download the selected ARM64 build
+        if: inputs.operation != 'Check upstream'
         uses: actions/download-artifact@v8
         with:
-          run-id: ${{ steps.pick.outputs.run_id }}
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.source.outputs.build }}
+          artifact-ids: ${{ steps.source.outputs.artifact }}
+          digest-mismatch: error
           path: release-assets
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create GitHub release
+      - name: Inspect the AppImage without running it
+        id: image
+        if: inputs.operation != 'Check upstream'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          VERSION: ${{ steps.ver.outputs.version }}
-          REL_DATE: ${{ steps.rel_date.outputs.date }}
-          DRAFT: ${{ github.event.inputs.draft }}
+          OPERATION: ${{ inputs.operation }}
+          TESTED_SHA256: ${{ inputs.tested_sha256 }}
         run: |
-          TAG="v${VERSION}"
-
-          args=(
-            "$TAG"
-            --repo "$REPO"
-            --target "${{ steps.sha.outputs.sha }}"
-            --title "v${VERSION} (${REL_DATE})"
-            --notes "## Release Notes – v${VERSION}
-
-          ### Fix
-
-          ### Improvements
-
-          ### Feature
-
-          ### Chores"
-          )
-
-          if [[ "$DRAFT" == "true" ]]; then
-            args+=(--draft)
+          if ! command -v unsquashfs >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends squashfs-tools
           fi
+          python3 -IB scripts/ci/pi_release.py image
 
-          while IFS= read -r -d '' file; do
-            args+=("$file")
-          done < <(find release-assets -type f -print0)
+  create_release:
+    if: inputs.operation == 'Create draft'
+    needs: verify
+    concurrency:
+      group: pi-stable-draft
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.verify.outputs.build }}
+          artifact-ids: ${{ needs.verify.outputs.artifact }}
+          digest-mismatch: error
+          path: release-assets
 
-          gh release create "${args[@]}"
-
-      - name: Refresh the website and the firmware
-        if: ${{ github.event.inputs.draft != 'true' }}
+      - name: Save the tested AppImage for manual publication
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: gh workflow run pages.yml --repo "$REPO" --ref main
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          BUILD: ${{ needs.verify.outputs.build }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+          HELPER: ${{ needs.verify.outputs.helper }}
+        run: |
+          set -euo pipefail
+          name="LIVI-$VERSION-linux-arm64.AppImage"
+          file="release-assets/$name"
+          if [[ ! -f "$file" || -L "$file" ]]; then
+            echo "::error::Expected a regular ARM64 AppImage in the verified artifact."
+            exit 1
+          fi
+          echo "$DIGEST  $file" | sha256sum --check
+          base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/pi-stable" --jq .object.sha)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "::error::pi-stable moved. Build and test the new commit before drafting."
+            exit 1
+          fi
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI)
+
+          Linux ARM64 release from the Raspberry Pi fork, prepared $(date -u +%F).
+          [Source]($base/commit/$GITHUB_SHA) · [Build]($base/actions/runs/$BUILD)
+
+          Leave Nightly off. Check any pinned radio helper permissions before installing.
+          The AppImage updates the host. A kiosk install may reboot it.
+
+          AppImage SHA-256 \`$DIGEST\`
+
+          livi-helperd SHA-256 \`$HELPER\`
+          EOF
+          # Only the job with push access can see drafts. Recheck after obtaining the draft lock.
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$VERSION" --jq '.[].ref')
+          if grep -Fxq "v$VERSION" <<< "$releases" || grep -Fxq "refs/tags/v$VERSION" <<< "$refs"; then
+            echo "::error::v$VERSION already has a release, draft or tag. Review the existing entry."
+            exit 1
+          fi
+          gh release create "v$VERSION" "$file" --repo "$GITHUB_REPOSITORY" --draft \
+            --target "$GITHUB_SHA" --title "LIVI $VERSION for Raspberry Pi" --notes-file "$RUNNER_TEMP/notes.md"
+          echo "Review the [draft]($base/releases), add changes and the upstream base, and publish manually." >> "$GITHUB_STEP_SUMMARY"

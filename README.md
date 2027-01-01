@@ -6,6 +6,9 @@
 
 ## Raspberry Pi builds
 
+[![Upstream stable](https://img.shields.io/github/v/release/f-io/LIVI?label=upstream%20stable)](https://github.com/f-io/LIVI/releases/latest)
+[![Pi stable](https://img.shields.io/github/v/release/annanm/LIVI?label=Pi%20stable)](https://github.com/annanm/LIVI/releases/latest)
+
 Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI)
 
 This fork maintains a [stable Linux ARM64 AppImage](https://github.com/annanm/LIVI/releases/latest) on `pi-stable`.
@@ -22,9 +25,9 @@ and can replace custom kiosk settings. For a fresh installation from this checko
 `LIVI_REPO=annanm/LIVI` and `LIVI_INSTALLER_BRANCH=pi-stable` in the installer's environment and choose **release**.
 On an existing upstream 11.0.0 Pi, launch once with `UPDATE_REPO=annanm/LIVI` to switch through the in-app updater.
 
-For maintainers, build `pi-stable` with only Linux ARM64 selected and **Publish nightly release** off.
-Use increasing three-part numeric versions. Tag the exact build commit and attach its AppImage to the matching release.
-Keep upstream tags separate from fork tags. Include the upstream version and any local changes in each release note.
+To compare the actual stable commits, run [release → Check upstream](https://github.com/annanm/LIVI/actions/workflows/release.yml)
+on `pi-stable`. The [Pi release guide](docs/pi-releases.md) covers test branches, ARM64 builds,
+checksum verification and draft releases. The maintainer merges and publishes manually.
 
 ## Upstream project
 

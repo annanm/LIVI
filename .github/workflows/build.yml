@@ -1,18 +1,13 @@
 name: build
-run-name: "build → ${{ github.event.workflow_run.head_branch || github.ref_name }}"
+run-name: "build → ${{ github.ref_name }}"
 
 on:
-  workflow_run:
-    workflows: ["checks"]
-    branches: [main]
-    types: [completed]
-
   workflow_dispatch:
     inputs:
       linux_x64:
         description: "Build Linux x64"
         type: boolean
-        default: true
+        default: false
       linux_arm64:
         description: "Build Linux arm64"
         type: boolean
@@ -20,27 +15,26 @@ on:
       macos_arm64:
         description: "Build macOS arm64 (dmg)"
         type: boolean
-        default: true
+        default: false
       macos_x64:
         description: "Build macOS x64 (dmg)"
         type: boolean
-        default: true
+        default: false
       android_arm64:
         description: "Build Android arm64 (apk)"
         type: boolean
-        default: true
+        default: false
       ios_arm64:
         description: "Build iOS arm64 (unsigned ipa)"
         type: boolean
-        default: true
+        default: false
       publish_nightly:
         description: "Publish nightly release"
         type: boolean
-        default: true
+        default: false
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 env:
   CARGO_INCREMENTAL: 0
@@ -48,7 +42,6 @@ env:
 jobs:
   plan:
     name: Plan build matrix
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') }}
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -57,7 +50,6 @@ jobs:
       - id: plan
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
           IN_LINUX_X64: ${{ inputs.linux_x64 }}
           IN_LINUX_ARM64: ${{ inputs.linux_arm64 }}
           IN_MACOS_ARM64: ${{ inputs.macos_arm64 }}
@@ -72,7 +64,7 @@ jobs:
             entries+=("{\"os\":\"$1\",\"runner\":\"$2\",\"arch\":\"$3\",\"artifact_ext\":\"$4\"}")
           }
           want() {
-            [[ "$EVENT_NAME" == workflow_run || "${1,,}" == true ]]
+            [[ "${1,,}" == true ]]
           }
           if want "$IN_LINUX_X64"; then add linux ubuntu-24.04 x64 AppImage; fi
           if want "$IN_LINUX_ARM64"; then add linux ubuntu-24.04-arm arm64 AppImage; fi
@@ -95,13 +87,12 @@ jobs:
           echo "Empty: $is_empty"
 
   build:
-    name: Build ${{ matrix.artifact_ext }} (${{ matrix.os == 'apple' && matrix.arch || format('{0}-{1}', matrix.os, matrix.arch) }}) on ${{ github.event.workflow_run.head_branch || github.ref_name }}
+    name: Build ${{ matrix.artifact_ext }} (${{ matrix.os == 'apple' && matrix.arch || format('{0}-{1}', matrix.os, matrix.arch) }}) on ${{ github.ref_name }}
     needs: plan
     if: ${{ needs.plan.outputs.is_empty != 'true' }}
     runs-on: ${{ matrix.runner }}
     env:
-      BUILD_BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
-      BUILD_SHA: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.workflow_run.head_sha }}
+      BUILD_SHA: ${{ github.sha }}
 
     strategy:
       fail-fast: false
@@ -111,7 +102,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref || github.event.workflow_run.head_sha }}
+          ref: ${{ env.BUILD_SHA }}
+          persist-credentials: false
 
       - name: Read version from native/Cargo.toml
         id: pkg
@@ -300,6 +292,7 @@ jobs:
         with:
           name: ${{ format('LIVI-{0}-{1}-{2}.{3}', steps.pkg.outputs.version, matrix.os, matrix.arch, matrix.artifact_ext) }}
           path: dist/*.${{ matrix.artifact_ext }}
+          if-no-files-found: error
           retention-days: 7
 
       - name: Save cargo cache
@@ -308,50 +301,14 @@ jobs:
         with:
           key: ${{ steps.cargo.outputs.key }}
 
-      - name: Push badges to version branch
-        if: matrix.os == 'linux' && matrix.arch == 'x64' && (env.BUILD_BRANCH == 'main' || env.BUILD_BRANCH == 'dev')
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ steps.pkg.outputs.version }}
-        run: |
-          set -euo pipefail
-          GSTREAMER="$(tr -d '[:space:]' < assets/gstreamer/linux-x64/version.txt 2>/dev/null || true)"
-          RUST="$(rustc --version | cut -d' ' -f2)"
-          SLINT="$(sed -n '/^name = "slint"$/{n;s/^version = "\(.*\)"/\1/p;}' native/Cargo.lock)"
-          badge() {
-            echo "{\"schemaVersion\":1,\"label\":\"$2\",\"message\":\"$3\",\"color\":\"$4\"}" > ".github/badges/${BUILD_BRANCH}-$1.json"
-          }
-
-          rm -rf "$RUNNER_TEMP/badges"
-          git clone --depth=1 --branch version "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}" "$RUNNER_TEMP/badges"
-          cd "$RUNNER_TEMP/badges"
-          git config user.name "github-actions"
-          git config user.email "github-actions@github.com"
-          mkdir -p .github/badges
-          badge version "$BUILD_BRANCH" "v${VERSION}" lightblue
-          badge rust rust "$RUST" orange
-          badge slint slint "$SLINT" blue
-          if [[ -n "$GSTREAMER" ]]; then
-            badge gstreamer gstreamer "$GSTREAMER" blue
-          fi
-          git add ".github/badges/${BUILD_BRANCH}-"*.json
-          git commit -m "chore(badges): ${BUILD_BRANCH} -> v${VERSION}, rust ${RUST}, slint ${SLINT}, gstreamer ${GSTREAMER:-n/a}" || echo "No changes"
-          for attempt in 1 2 3; do
-            git push && break
-            [ "$attempt" = 3 ] && exit 1
-            git pull --rebase
-          done
-
   nightly:
     name: Publish rolling nightly
     needs: build
-    if: ${{ !cancelled() && needs.build.result != 'skipped' && github.event_name == 'workflow_dispatch' && inputs.publish_nightly }}
+    if: ${{ needs.build.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.publish_nightly }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: write
+      actions: read
 
     steps:
       - name: Download build artifacts
@@ -444,9 +401,3 @@ jobs:
               --notes-file notes.md \
               "${files[@]}"
           fi
-
-      - name: Refresh the website and the firmware
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: gh workflow run pages.yml --repo "$REPO" --ref main

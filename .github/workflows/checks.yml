@@ -4,7 +4,10 @@ on:
   push:
     branches: ["**"]
   pull_request:
-    branches: [main, dev]
+    branches: [main, dev, pi-stable]
+
+permissions:
+  contents: read
 
 concurrency:
   group: checks-${{ github.ref }}
@@ -223,5 +226,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color
 
-      - name: Check the license headers
-        run: sh scripts/spdx-header.sh --check
+      - name: Check the license headers and Pi release validation
+        run: |
+          sh scripts/spdx-header.sh --check
+          python3 -IB -m unittest discover -s scripts/ci -p test_pi_release.py
