@@ -250,7 +250,11 @@ impl Services {
             }
             _ => None,
         };
-        let ctrl = CompositorControl::connect(ctrl_path);
+        let ctrl = if compositor.is_some() && !cfg!(livi_os) && crate::power::owns_host() {
+            CompositorControl::after_spawn(ctrl_path)
+        } else {
+            CompositorControl::connect(ctrl_path)
+        };
         tokio::spawn(follow_displays(ctrl.displays(), hub.clone()));
         tokio::spawn(follow_blurs(ctrl.blurs(), hub.clone()));
         if let Some(blur) = asks.blur.take() {

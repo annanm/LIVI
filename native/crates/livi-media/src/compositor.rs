@@ -16,9 +16,12 @@ use livi_output_proto::ctrl::{Command, Region, TouchCal};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 const TITLEBAR_H: u32 = 32;
 const RECONNECT_EVERY: Duration = Duration::from_millis(500);
+const STARTUP_RETRY: Duration = Duration::from_millis(20);
+const STARTUP_WINDOW: Duration = Duration::from_secs(2);
 const TOUCH_BACKLOG: usize = 64;
 
 pub fn env(cfg: &Config, ctrl: &Path) -> Vec<(String, String)> {
@@ -255,6 +258,16 @@ pub struct CompositorControl {
 
 impl CompositorControl {
     pub fn connect(path: PathBuf) -> Self {
+        Self::start(path, false)
+    }
+
+    /// A freshly spawned kiosk compositor binds its control socket only
+    /// after setting up the display. Give that first connection a shorter wait.
+    pub fn after_spawn(path: PathBuf) -> Self {
+        Self::start(path, true)
+    }
+
+    fn start(path: PathBuf, just_spawned: bool) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let (panels_tx, panels) = watch::channel(HashMap::new());
         let (ui_tx, ui) = watch::channel(None);
@@ -272,7 +285,7 @@ impl CompositorControl {
                 touches.clone(),
                 fullscreen.clone(),
             )
-            .run(rx),
+            .run(rx, just_spawned),
         );
         Self {
             tx,
@@ -468,6 +481,42 @@ struct Incoming {
     touch: Vec<(String, String)>,
 }
 
+struct Retry {
+    timer: Interval,
+    startup_until: Option<Instant>,
+}
+
+impl Retry {
+    fn new(just_spawned: bool) -> Self {
+        let mut timer = tokio::time::interval(if just_spawned {
+            STARTUP_RETRY
+        } else {
+            RECONNECT_EVERY
+        });
+        if just_spawned {
+            timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        }
+        Self {
+            timer,
+            startup_until: just_spawned.then(|| Instant::now() + STARTUP_WINDOW),
+        }
+    }
+
+    fn attempted(&mut self, connected: bool) {
+        if self
+            .startup_until
+            .is_some_and(|end| connected || Instant::now() >= end)
+        {
+            self.startup_until = None;
+            self.timer =
+                tokio::time::interval_at(Instant::now() + RECONNECT_EVERY, RECONNECT_EVERY);
+            // A long connection can leave many ticks pending on disconnect.
+            self.timer
+                .set_missed_tick_behavior(MissedTickBehavior::Skip);
+        }
+    }
+}
+
 impl Actor {
     fn new(
         path: PathBuf,
@@ -492,9 +541,9 @@ impl Actor {
         }
     }
 
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>, just_spawned: bool) {
         let (lines_tx, mut lines) = mpsc::unbounded_channel::<Option<String>>();
-        let mut retry = tokio::time::interval(RECONNECT_EVERY);
+        let mut retry = Retry::new(just_spawned);
         loop {
             tokio::select! {
                 cmd = rx.recv() => match cmd {
@@ -505,8 +554,9 @@ impl Actor {
                     Some(line) => self.on_line(&line).await,
                     None => self.writer = None,
                 },
-                _ = retry.tick(), if self.writer.is_none() => {
+                _ = retry.timer.tick(), if self.writer.is_none() => {
                     self.try_connect(&lines_tx).await;
+                    retry.attempted(self.writer.is_some());
                 }
             }
         }
@@ -726,10 +776,86 @@ mod tests {
         )
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_spawned_compositor_retries_quickly_only_until_connected() {
+        let mut retry = Retry::new(true);
+        let first = retry.timer.tick().await;
+        retry.attempted(false);
+        assert_eq!(retry.timer.tick().await - first, STARTUP_RETRY);
+        retry.attempted(true);
+        let connected = Instant::now();
+        assert_eq!(retry.timer.tick().await - connected, RECONNECT_EVERY);
+        tokio::time::advance(RECONNECT_EVERY * 10).await;
+        retry.timer.tick().await;
+        retry.attempted(false);
+        assert!(
+            tokio::time::timeout(STARTUP_RETRY, retry.timer.tick())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_socket_connects_quickly_only_on_the_first_connection() {
+        let dir = TempDir::new();
+        let path = dir.0.join("ctrl");
+        let ctrl = CompositorControl::after_spawn(path.clone());
+        ctrl.backdrop("#102030");
+        // Let the actor miss the socket before the compositor finishes starting.
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        let listener = UnixListener::bind(path).unwrap();
+        let (stream, _) = tokio::time::timeout(STARTUP_RETRY * 3, listener.accept())
+            .await
+            .expect("first connection still waiting for the ordinary retry")
+            .unwrap();
+        let (rd, wr) = stream.into_split();
+        let mut rd = BufReader::new(rd);
+        assert_eq!(line(&mut rd).await, "backdrop 16 32 48\n");
+        drop((rd, wr));
+        assert!(
+            tokio::time::timeout(RECONNECT_EVERY / 2, listener.accept())
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(RECONNECT_EVERY, listener.accept())
+            .await
+            .expect("no reconnect")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_and_external_compositors_use_the_regular_retry() {
+        let mut external = Retry::new(false);
+        let first = external.timer.tick().await;
+        external.attempted(false);
+        assert_eq!(external.timer.tick().await - first, RECONNECT_EVERY);
+
+        let mut missing = Retry::new(true);
+        missing.timer.tick().await;
+        tokio::time::advance(STARTUP_WINDOW).await;
+        missing.timer.tick().await;
+        missing.attempted(false);
+        let expired = Instant::now();
+        assert_eq!(missing.timer.tick().await - expired, RECONNECT_EVERY);
+    }
+
     #[tokio::test]
     async fn state_reaches_the_compositor_and_is_sent_again_after_a_reconnect() {
+        reconnect(false).await;
+        reconnect(true).await;
+    }
+
+    async fn reconnect(just_spawned: bool) {
         let dir = TempDir::new();
-        let (comp, ctrl) = setup(&dir);
+        let path = dir.0.join("ctrl");
+        let comp = FakeCompositor {
+            listener: UnixListener::bind(&path).unwrap(),
+        };
+        let ctrl = if just_spawned {
+            CompositorControl::after_spawn(path)
+        } else {
+            CompositorControl::connect(path)
+        };
         ctrl.videoshow("main", false);
         ctrl.backdrop("#102030");
         let (mut rd, wr) = comp.accept().await;
