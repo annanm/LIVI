@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use livi_core_proto::state::{Front, PerScreen, State};
 use tokio::net::UnixListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 mod app;
 mod audio;
@@ -106,6 +106,16 @@ impl Instance {
 async fn goodbye(core: &Core) {
     let _ = tokio::time::timeout(Duration::from_secs(3), core.goodbye()).await;
     let _ = tokio::time::timeout(Duration::from_secs(4), core.shared.clone().leave_phones()).await;
+}
+
+// gst-device-monitor briefly opens ALSA devices, even when it lists Pulse
+// outputs. On a kiosk a concurrent open can leave PipeWire without a sink.
+// Let the UI report its first page before scanning the settings choices.
+// A missing page must not prevent discovery. Playback starts independently.
+async fn wait_to_scan_audio(page: Option<watch::Receiver<String>>) {
+    if let Some(mut page) = page {
+        let _ = tokio::time::timeout(Duration::from_secs(1), page.changed()).await;
+    }
 }
 
 pub async fn run(
@@ -246,11 +256,17 @@ pub async fn run(
     tokio::spawn(fonts::follow(core.clone(), user_data.join("fonts")));
     let leaving =
         files::state_files::wanted().then(|| files::state_files::start(&core, &user_data));
-    tokio::spawn(audio::audio_devices::follow(
-        core.hub.clone(),
-        res.gstreamer.clone(),
-        core.shared.clone(),
-    ));
+    let page = (cfg!(all(target_os = "linux", not(livi_os)))
+        && power::owns_host()
+        && res.compositor.is_some()
+        && matches!(res.ui, Some(resources::UiCmd::Exec { .. })))
+    .then(|| core.ui_path.subscribe());
+    let scan =
+        audio::audio_devices::follow(core.hub.clone(), res.gstreamer.clone(), core.shared.clone());
+    tokio::spawn(async move {
+        wait_to_scan_audio(page).await;
+        scan.await;
+    });
     if cfg!(target_os = "linux") {
         tokio::spawn(system::bluetooth::follow(
             core.hub.clone(),
@@ -367,6 +383,33 @@ fn lock_instance(path: &Path) -> Result<File, String> {
 mod tests {
     use super::*;
     use crate::files::config_file::tests::TempDir;
+
+    #[tokio::test(start_paused = true)]
+    async fn audio_discovery_can_start_on_the_first_page() {
+        let (path, page) = watch::channel(String::new());
+        let start = tokio::time::Instant::now();
+        let mut wait = std::pin::pin!(wait_to_scan_audio(Some(page)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut wait)
+                .await
+                .is_err()
+        );
+        path.send_replace("/".into());
+        wait.await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_an_unreported_kiosk_page_delays_the_audio_scan() {
+        let (path, page) = watch::channel(String::new());
+        let start = tokio::time::Instant::now();
+        wait_to_scan_audio(None).await;
+        path.send_replace("/settings".into());
+        wait_to_scan_audio(Some(page)).await;
+        assert!(start.elapsed().is_zero());
+        wait_to_scan_audio(Some(path.subscribe())).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
 
     #[test]
     fn a_second_core_finds_the_lock_taken() {
