@@ -24,9 +24,13 @@ On direct DRM output, `compositor.log` records these microsecond timestamps from
 - `first-control` records the socket listener and first accepted client. The difference includes client retry and service dispatch time.
 - `first-ui-frame` records the successful attempt's queue timestamp, kernel display flip and completion callback. It travels with the submitted frame and counts presented UI elements on the main output. A video-only frame, a cursor or an initial blank modeset cannot qualify. A fully transparent GPU buffer can still count as a UI surface.
 
-If the first UI draw on the main output fails, the compositor schedules a redraw after 16, 64 and 192 ms on successive failures. It then waits one second, two seconds and finally five seconds between retries. New damage can prompt an earlier redraw. The first six failures are logged, then failures 8, 16, 32 and so on. Replacing the output resets the retry state. The marker is emitted only once per compositor process.
+If the first UI draw on the main output fails, the compositor schedules a redraw after 16, 64 and 192 ms on successive failures. It then waits one second, two seconds and finally five seconds between retries. New damage can prompt an earlier redraw. The first six failures are logged, then failures 8, 16, 32 and so on. A successful retry, session reactivation or output replacement resets the retry delay. The marker is emitted only once per compositor process.
 
 Until the main output presents its first UI frame, the compositor warns once per accepted flip still pending after two seconds. It distinguishes an initial flip without visible UI from a flip carrying the UI. It leaves the flip in flight. Missing display devices and failed output setup require separate diagnosis. Exclude runs with retries or pending warnings from clean timing comparisons and retain their logs for reliability testing.
+
+A failed redraw can leave a Wayland client waiting for its frame callback. After the first UI presentation on the main output, the compositor retries failed draws there on the same schedule. This covers UI, video and mixed scenes. Look for `redraw retry`. A later failure does not produce another first-frame marker. Other outputs keep their existing behavior.
+
+A flip already accepted by the driver stays in flight. The two-second warning covers startup only. A queue call that blocks inside the driver also blocks the pending timer. A quiet log cannot rule out a slow mode set. Compare the control connection and first submission intervals as well.
 
 The systemd invocation identifies one service start. A compositor restart within that service can keep the same ID. Outside systemd the ID can be `-`. The core opens a fresh compositor log when it launches the compositor. Save the log before restarting LIVI. Check the service lifetime, UI launch count and output connector before comparing results.
 

@@ -3,14 +3,14 @@
 // Additional terms: see NOTICE
 
 use super::{
-    FirstUiRetry, Offered, assign, calibrated, choose, panel_id, panel_name, size_of, timing_mm,
+    Offered, UiRetry, assign, calibrated, choose, panel_id, panel_name, size_of, timing_mm,
     wl_output_in,
 };
 use std::time::{Duration, Instant};
 
 #[test]
-fn first_ui_retries_back_off_and_throttle_logs() {
-    let mut retry = FirstUiRetry::default();
+fn ui_retries_back_off_and_throttle_logs() {
+    let mut retry = UiRetry::default();
     assert!(!retry.ready(false, false));
     let now = Instant::now();
     for attempt in 1..=40 {
@@ -33,8 +33,57 @@ fn first_ui_retries_back_off_and_throttle_logs() {
 }
 
 #[test]
+fn failures_after_startup_retry_only_on_the_main_screen() {
+    let mut retry = UiRetry::default();
+    assert!(!retry.retry_redraw(0));
+    retry.presented = true;
+    assert!(retry.retry_redraw(0));
+    assert!(!retry.retry_redraw(1));
+}
+
+#[test]
+fn reactivation_and_successful_retries_reset_the_delay() {
+    let mut retry = UiRetry::default();
+    let now = Instant::now();
+    retry.queued(0, false);
+    retry.presented = true;
+    for _ in 0..10 {
+        retry.schedule(now);
+    }
+    assert_eq!(retry.attempts, 10);
+    retry.reactivate();
+    assert!(retry.presented);
+    assert!(retry.deadline.is_none());
+    assert!(retry.warn_at.is_none());
+    assert_eq!(retry.schedule(now), (16, true));
+    retry.begin();
+    retry.queued(0, true);
+    assert!(retry.warn_at.is_none());
+    retry.completed();
+    assert_eq!(retry.schedule(now), (16, true));
+}
+
+#[test]
+fn an_old_completion_does_not_cancel_a_new_retry_after_resume() {
+    for presented in [false, true] {
+        let mut retry = UiRetry {
+            presented,
+            ..UiRetry::default()
+        };
+        retry.reactivate();
+        let then = Instant::now() - Duration::from_millis(20);
+        retry.schedule(then);
+        retry.completed();
+        assert!(retry.ready(false, false));
+        assert!(!retry.ready(true, false));
+        retry.begin();
+        assert_eq!(retry.schedule(Instant::now()), (64, true));
+    }
+}
+
+#[test]
 fn a_slow_pending_flip_warns_once_and_blocks_new_frames() {
-    let mut retry = FirstUiRetry::default();
+    let mut retry = UiRetry::default();
     for (ui, warning) in [
         (false, "initial flip pending for two seconds"),
         (true, "first UI flip pending for two seconds"),
@@ -52,7 +101,7 @@ fn a_slow_pending_flip_warns_once_and_blocks_new_frames() {
 
 #[test]
 fn pending_warnings_only_cover_startup_on_the_main_output() {
-    let mut retry = FirstUiRetry::default();
+    let mut retry = UiRetry::default();
     retry.queued(1, false);
     assert!(retry.warn_at.is_none());
     retry.queued(0, false);
@@ -65,8 +114,8 @@ fn pending_warnings_only_cover_startup_on_the_main_output() {
 }
 
 #[test]
-fn an_earlier_redraw_consumes_the_first_ui_retry() {
-    let mut retry = FirstUiRetry::default();
+fn an_earlier_redraw_consumes_the_ui_retry() {
+    let mut retry = UiRetry::default();
     let later = Instant::now() + Duration::from_secs(60);
     assert_eq!(retry.schedule(later), (16, true));
     assert!(!retry.ready(false, false));

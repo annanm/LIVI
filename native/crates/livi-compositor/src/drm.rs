@@ -122,21 +122,21 @@ struct Output {
     frame_pending: bool,
     direct: usize,
     needs_redraw: bool,
-    first_ui_retry: FirstUiRetry,
+    ui_retry: UiRetry,
 }
 
 // Without a queued frame there may be no vblank or new client damage to
 // wake us up. Let the regular event loop pump retry the main screen. Keep
 // the deadline with the output so unplugging it also cancels the retry.
 #[derive(Default)]
-struct FirstUiRetry {
+struct UiRetry {
     attempts: u32,
     deadline: Option<Instant>,
     warn_at: Option<(Instant, &'static str)>,
     presented: bool,
 }
 
-impl FirstUiRetry {
+impl UiRetry {
     fn schedule(&mut self, now: Instant) -> (u64, bool) {
         let ms = match self.attempts {
             0 => 16,
@@ -163,6 +163,25 @@ impl FirstUiRetry {
         self.warn_at = None;
     }
 
+    fn reactivate(&mut self) {
+        self.attempts = 0;
+        self.begin();
+    }
+
+    fn completed(&mut self) {
+        // After a resume, a flip from before the pause can complete while
+        // the first new draw is backing off. Only begin() consumes that retry.
+        if self.deadline.is_none() {
+            self.attempts = 0;
+        }
+    }
+
+    // After startup, all main-screen content shares the same Wayland frame
+    // callbacks, even when a video surface is the only thing on screen.
+    fn retry_redraw(&self, screen_idx: usize) -> bool {
+        self.presented && screen_idx == 0
+    }
+
     fn queued(&mut self, screen_idx: usize, ui: bool) {
         // The initial modeset can block a later UI redraw just like a UI flip.
         if screen_idx == 0 && !self.presented {
@@ -184,23 +203,24 @@ impl FirstUiRetry {
 
 impl Output {
     fn ready(&self) -> bool {
-        self.first_ui_retry
-            .ready(self.frame_pending, self.needs_redraw)
+        self.ui_retry.ready(self.frame_pending, self.needs_redraw)
     }
 
-    fn failed(&mut self, first_ui: bool, stage: &str, error: impl std::fmt::Display) {
-        if !first_ui {
+    fn failed(&mut self, retry: bool, stage: &str, error: impl std::fmt::Display) {
+        if !retry {
             log::error!("{stage}: {error}");
             return;
         }
         // Rendering may already have consumed the damage before the flip failed.
         self.surface.reset_buffer_ages();
-        let (ms, report) = self.first_ui_retry.schedule(Instant::now());
+        let (ms, report) = self.ui_retry.schedule(Instant::now());
         if report {
-            log::error!(
-                "{}: {stage}: {error}, first UI retry in {ms} ms",
-                self.connector
-            );
+            let kind = if self.ui_retry.presented {
+                "redraw retry"
+            } else {
+                "first UI retry"
+            };
+            log::error!("{}: {stage}: {error}, {kind} in {ms} ms", self.connector);
         }
     }
 
@@ -792,7 +812,7 @@ fn light(
         frame_pending: false,
         direct: 0,
         needs_redraw: true,
-        first_ui_retry: FirstUiRetry::default(),
+        ui_retry: UiRetry::default(),
     };
     let (lw, lh) = output.logical();
     drm.outputs.push(output);
@@ -977,6 +997,7 @@ fn session_event(state: &mut LiviState, event: SessionEvent) {
                     log::error!("{} did not reset: {e}", output.connector);
                 }
                 output.frame_pending = false;
+                output.ui_retry.reactivate();
                 output.needs_redraw = true;
             }
             rescan(state);
@@ -1013,11 +1034,12 @@ fn vblank(state: &mut LiviState, crtc: crtc::Handle, metadata: Option<&DrmEventM
     let Some(output) = drm.outputs.iter_mut().find(|o| o.crtc == crtc) else {
         return;
     };
-    output.first_ui_retry.warn_at = None;
+    output.ui_retry.warn_at = None;
     match output.surface.frame_submitted() {
         Ok(Some(Some(queue_us))) => {
             let done_us = monotonic_us();
-            output.first_ui_retry.presented = true;
+            output.ui_retry.completed();
+            output.ui_retry.presented = true;
             if !drm.first_ui_seen {
                 drm.first_ui_seen = true;
                 log::info!(
@@ -1032,13 +1054,10 @@ fn vblank(state: &mut LiviState, crtc: crtc::Handle, metadata: Option<&DrmEventM
                 );
             }
         }
-        Ok(_) => {}
+        Ok(Some(None)) => output.ui_retry.completed(),
+        Ok(None) => {}
         // After a session resume the next frame may be submitted here.
-        Err(e) => output.failed(
-            output.screen_idx == 0 && !output.first_ui_retry.presented,
-            "frame not submitted",
-            e,
-        ),
+        Err(e) => output.failed(output.screen_idx == 0, "frame not submitted", e),
     }
     output.frame_pending = false;
     if output.ready() {
@@ -1065,7 +1084,7 @@ pub fn pump(state: &mut LiviState) {
         .filter_map(|o| {
             // An accepted flip is still owned by the driver. Never submit over it.
             if o.frame_pending
-                && let Some(message) = o.first_ui_retry.pending_warning()
+                && let Some(message) = o.ui_retry.pending_warning()
             {
                 log::warn!("{}: {message}", o.connector);
             }
@@ -1115,16 +1134,17 @@ pub fn render(state: &mut LiviState, screen_idx: usize) {
         return;
     };
     output.needs_redraw = false;
-    output.first_ui_retry.begin();
+    output.ui_retry.begin();
     let clear = parts.clear;
-    if screen_idx != 0 || output.first_ui_retry.presented {
+    if screen_idx != 0 || output.ui_retry.presented {
         parts.ui = 0..0;
     }
-    let first_ui = !parts.ui.is_empty();
+    let redraw = output.ui_retry.retry_redraw(screen_idx);
+    let retry = !parts.ui.is_empty() || redraw;
     let (elements, ui) = match crate::render::calibrated(renderer, parts, output.logical()) {
         Ok(elements) => elements,
         Err(e) => {
-            output.failed(first_ui, "calibration failed", e);
+            output.failed(retry, "calibration failed", e);
             return;
         }
     };
@@ -1154,18 +1174,18 @@ pub fn render(state: &mut LiviState, screen_idx: usize) {
                 .any(|e| frame.states.element_was_presented(e.id().clone()));
             match output.surface.queue_frame(measure.then(monotonic_us)) {
                 Ok(()) => {
-                    output.first_ui_retry.queued(screen_idx, measure);
+                    output.ui_retry.queued(screen_idx, measure);
                     true
                 }
                 Err(e) => {
                     drop(frame);
-                    output.failed(measure, "display flip", e);
+                    output.failed(measure || redraw, "display flip", e);
                     return;
                 }
             }
         }
         Err(e) => {
-            output.failed(first_ui, "render failed", e);
+            output.failed(retry, "render failed", e);
             return;
         }
     };
