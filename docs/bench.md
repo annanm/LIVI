@@ -32,6 +32,14 @@ The systemd invocation identifies one service start. A compositor restart within
 
 Use a kernel flip timestamp only when it is nonzero and lies between queue and callback. Keep the callback as a separate upper bound otherwise. The marker measures a display transaction. It does not measure panel light, a completed page layout, working touch or projection video.
 
+## Selecting the main display on Linux
+
+Direct DRM uses one graphics card. With an explicit main connector, LIVI checks the seat's cards for a connected port of that name in `/sys/class/drm` before opening them. For example, `DSI-1` may belong to a different card from `HDMI-A-1`. Automatic selection keeps the original probe order. If names repeat, the first connected match in seat order wins. Secondary screens must be on the selected card.
+
+For a panel that appears late, set `LIVI_DRM_WAIT_MS=500` in the process environment to allow up to half a second for the named port to report connected. The wait is off by default, requires a main connector and is capped at one second. LIVI rescans about every 50 ms and returns as soon as it finds the port. An absent port can cost the full wait. Detection time and display setup are additional. A missing match falls back to the normal probe order. There is no later switch between cards.
+
+Check the compositor's `displays on` log against the card that owns the connector. Verify rendering, touch and a cold start on the actual panel. A sysfs match does not establish EGL or buffer import support.
+
 ## Local Linux checks
 
 Use the repository’s Linux build dependencies and stable Rust toolchain. Run `dprint check` from the repository root. From `native/`, use the [contribution checks](../CONTRIBUTING.md) and build the two binaries.

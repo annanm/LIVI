@@ -46,6 +46,7 @@ use livi_output_proto::ctrl::TouchCal;
 use crate::render::LiviElement;
 use crate::state::LiviState;
 
+mod cards;
 mod libinput;
 mod modes;
 
@@ -253,7 +254,8 @@ fn start(
         })
         .map_err(|e| e.error)?;
     let seat = session.seat();
-    let (device, notifier, fd) = open_device(&mut session, &seat)?;
+    let main = role_env(state, 0, "CONNECTOR");
+    let (device, notifier, fd) = open_device(&mut session, &seat, main.as_deref())?;
 
     let gbm = GbmDevice::new(fd.clone())?;
     // SAFETY: no other code in this process creates EGL displays, smithay tracks this one.
@@ -332,9 +334,10 @@ fn start(
 fn open_device(
     session: &mut LibSeatSession,
     seat: &str,
+    main: Option<&str>,
 ) -> Result<(DrmDevice, DrmDeviceNotifier, DrmDeviceFd), Box<dyn std::error::Error>> {
     let mut waiting = None;
-    for path in udev::all_gpus(seat)? {
+    for path in cards::candidates(main, || udev::all_gpus(seat))? {
         let flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK;
         let fd = match session.open(&path, flags) {
             Ok(fd) => DrmDeviceFd::new(DeviceFd::from(fd)),
