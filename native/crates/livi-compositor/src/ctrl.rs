@@ -50,12 +50,19 @@ pub fn init(state: &mut LiviState, handle: &LoopHandle<'static, LiviState>) {
             return;
         }
     };
+    let ready_us = crate::drm::monotonic_us();
+    let mut first = true;
     listener.set_nonblocking(true).ok();
     handle
         .insert_source(
             Generic::new(listener, Interest::READ, Mode::Level),
-            |_, listener, state: &mut LiviState| {
+            move |_, listener, state: &mut LiviState| {
                 while let Ok((client, _)) = listener.accept() {
+                    if first {
+                        let accept_us = crate::drm::monotonic_us();
+                        log::info!("first-control ready_us={ready_us} accept_us={accept_us}");
+                        first = false;
+                    }
                     client.set_nonblocking(true).ok();
                     state.ctrl_client = Some(client);
                     state.ctrl_buf.clear();

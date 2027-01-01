@@ -1,0 +1,630 @@
+// SPDX-FileCopyrightText: 2026 annanm
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms: see NOTICE
+
+// Opt-in, local to the main UI. None of these actions write the vehicle API.
+export enum BenchPage { drive, controls, radio, system }
+export enum BenchCommand { open, close, tick, full-minute, late, unknown, cancel, voice-down, voice-up, voice-cancel }
+
+export global BenchState {
+    in property <bool> enabled;
+    in property <bool> shown;
+    in property <bool> banner;
+    in property <bool> expired;
+    in property <string> countdown;
+    in-out property <BenchPage> page: BenchPage.drive;
+    in-out property <bool> night: true;
+    in-out property <bool> playing: true;
+    in-out property <bool> feed: true;
+    in-out property <bool> mph: true;
+    in property <string> speed;
+    in property <string> rpm;
+    in property <float> fraction;
+    in property <string> gear;
+    in property <string> oil;
+    in property <string> event;
+    in-out property <int> volume: 32;
+    in-out property <bool> muted;
+    in property <string> uptime;
+    in property <string> temperature;
+    in property <string> display;
+    in property <string> version;
+    in property <string> radio;
+    in property <string> link;
+    callback command(BenchCommand);
+    callback button(string);
+
+    out property <color> ground: night ? #080e15 : #eef2f5;
+    out property <color> surface: night ? #141f2b : #ffffff;
+    out property <color> ink: night ? #f6fafc : #101d29;
+    out property <color> quiet: night ? #a0b3c7 : #445a6d;
+    out property <color> rule: night ? #273644 : #d1dce2;
+    out property <color> accent: night ? #61e4cc : #007562;
+    out property <color> active: night ? #123a37 : #cdede5;
+    out property <color> warning: night ? #ffc177 : #984803;
+}
+
+component Caption inherits Text {
+    color: BenchState.quiet;
+    font-weight: 500;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+    overflow: elide;
+    wrap: no-wrap;
+}
+
+component Action inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> solid;
+    in property <length> u: 1px;
+    in property <bool> enabled: true;
+    callback hit();
+    callback down();
+    callback up();
+    callback cancel();
+    property <color> tint: root.solid ? (BenchState.night ? #052923 : #ffffff) : root.selected ? BenchState.accent : BenchState.ink;
+    background: press.pressed ? BenchState.rule : root.solid ? BenchState.accent : root.selected ? BenchState.active : BenchState.surface;
+    border-radius: min(18 * u, self.height / 2);
+    opacity: root.enabled ? 1 : 0.55;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    property <length> text-width: root.label == "" ? 0px : caption.preferred-width + 9 * root.u;
+    symbol := Image {
+        x: (parent.width - self.width - root.text-width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.icon;
+        colorize: root.tint;
+        width: root.label == "" ? 30 * root.u : 23 * root.u;
+        height: self.width;
+    }
+    caption := Caption {
+        x: symbol.x + symbol.width + 9 * root.u;
+        y: 0;
+        height: parent.height;
+        text: root.label;
+        color: root.tint;
+        font-size: 19 * root.u;
+    }
+    press := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.hit(); }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { root.down(); }
+            if e.kind == PointerEventKind.up { root.up(); }
+            if e.kind == PointerEventKind.cancel { root.cancel(); }
+        }
+    }
+}
+
+component Metric inherits Rectangle {
+    in property <length> u;
+    in property <string> label;
+    in property <string> value;
+    in property <image> icon;
+    background: BenchState.surface;
+    border-radius: 20 * root.u;
+    Image {
+        x: 22 * root.u;
+        y: 21 * root.u;
+        width: 26 * root.u;
+        height: self.width;
+        source: root.icon;
+        colorize: BenchState.accent;
+    }
+    Caption {
+        x: 59 * root.u;
+        y: 20 * root.u;
+        height: 28 * root.u;
+        text: root.label;
+        font-size: 19 * root.u;
+        horizontal-alignment: left;
+    }
+    Caption {
+        x: 22 * root.u;
+        y: parent.height - 67 * root.u;
+        width: parent.width - 38 * root.u;
+        height: 50 * root.u;
+        text: root.value;
+        color: BenchState.ink;
+        font-size: 32 * root.u;
+        horizontal-alignment: left;
+    }
+}
+
+component Drive inherits Rectangle {
+    in property <length> u;
+    property <bool> live: BenchState.feed;
+    // The arc follows the displayed speed, in either unit.
+    dial := Rectangle {
+        x: 12 * root.u;
+        y: -8 * root.u;
+        width: 374 * root.u;
+        height: self.width;
+        for i in 65: Rectangle {
+            property <angle> theta: (-127 + i * 254 / 64) * 1deg;
+            property <bool> major: mod(i, 8) == 0;
+            property <length> radius: 167 * root.u;
+            x: (parent.width - self.width) / 2 + sin(self.theta) * self.radius;
+            y: (parent.height - self.height) / 2 - cos(self.theta) * self.radius;
+            width: (self.major ? 10 : 6) * root.u;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: root.live && i <= BenchState.fraction * 64 ? BenchState.accent : BenchState.rule;
+        }
+        Caption {
+            y: 61 * root.u;
+            width: parent.width;
+            height: 39 * root.u;
+            text: root.live ? BenchState.gear : "—";
+            color: BenchState.accent;
+            font-size: 28 * root.u;
+        }
+        Caption {
+            y: 95 * root.u;
+            width: parent.width;
+            height: 137 * root.u;
+            text: root.live ? BenchState.speed : "—";
+            color: BenchState.ink;
+            font-size: 119 * root.u;
+            font-weight: 700;
+            letter-spacing: -4 * root.u;
+        }
+        Caption {
+            y: 227 * root.u;
+            height: 30 * root.u;
+            width: parent.width;
+            text: BenchState.mph ? "MPH" : "KM/H";
+            font-size: 20 * root.u;
+            letter-spacing: 3 * root.u;
+        }
+        Caption {
+            y: 284 * root.u;
+            width: parent.width;
+            height: 35 * root.u;
+            text: !root.live ? "Feed lost" : BenchState.playing ? "Simulated drive" : "Paused";
+            color: !root.live ? BenchState.warning : BenchState.quiet;
+            font-size: 18 * root.u;
+        }
+    }
+    HorizontalLayout {
+        x: 411 * root.u;
+        y: 15 * root.u;
+        width: parent.width - self.x;
+        height: 133 * root.u;
+        spacing: 14 * root.u;
+        Metric {
+            u: root.u;
+            label: "Engine RPM";
+            value: root.live ? BenchState.rpm : "—";
+            icon: @image-url("icons/SpeedOutlined.svg");
+        }
+        Metric {
+            u: root.u;
+            label: "Oil temp";
+            value: root.live ? BenchState.oil + "C" : "—";
+            icon: @image-url("icons/DeviceThermostat.svg");
+        }
+    }
+    HorizontalLayout {
+        x: 411 * root.u;
+        y: 165 * root.u;
+        width: parent.width - self.x;
+        height: 66 * root.u;
+        spacing: 14 * root.u;
+        Action {
+            u: root.u;
+            icon: BenchState.playing ? @image-url("icons/Pause.svg") : @image-url("icons/PlayArrow.svg");
+            label: BenchState.playing ? "Pause" : "Resume";
+            solid: true;
+            enabled: root.live;
+            hit => { BenchState.playing = !BenchState.playing; }
+        }
+        Action {
+            u: root.u;
+            icon: @image-url("icons/SwapHorizOutlined.svg");
+            label: BenchState.mph ? "Use km/h" : "Use mph";
+            hit => { BenchState.mph = !BenchState.mph; BenchState.command(BenchCommand.tick); }
+        }
+    }
+    HorizontalLayout {
+        x: 411 * root.u;
+        y: 246 * root.u;
+        width: parent.width - self.x;
+        height: 66 * root.u;
+        spacing: 14 * root.u;
+        Action {
+            u: root.u;
+            icon: BenchState.night ? @image-url("icons/Brightness6Outlined.svg") : @image-url("icons/DarkModeOutlined.svg");
+            label: BenchState.night ? "Day mode" : "Night mode";
+            hit => { BenchState.night = !BenchState.night; }
+        }
+        Action {
+            u: root.u;
+            icon: @image-url("icons/LinkOutlined.svg");
+            label: root.live ? "Drop feed" : "Restore feed";
+            selected: !root.live;
+            hit => { BenchState.feed = !BenchState.feed; BenchState.command(BenchCommand.tick); }
+        }
+    }
+}
+
+component InputPad inherits Rectangle {
+    in property <length> u;
+    knob := Rectangle {
+        x: 38 * root.u;
+        y: 12 * root.u;
+        width: 252 * root.u;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: BenchState.surface;
+        for i in 51: Rectangle {
+            property <angle> theta: (-135 + 5.4 * i) * 1deg;
+            x: (parent.width - self.width) / 2 + sin(self.theta) * 109 * root.u;
+            y: (parent.height - self.height) / 2 - cos(self.theta) * 109 * root.u;
+            width: 6 * root.u;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: !BenchState.muted && i * 2 < BenchState.volume ? BenchState.accent : BenchState.rule;
+        }
+        Caption {
+            y: 69 * root.u;
+            width: parent.width;
+            height: 83 * root.u;
+            text: BenchState.muted ? "Mute" : "\{BenchState.volume}";
+            color: BenchState.ink;
+            font-size: (BenchState.muted ? 41 : 68) * root.u;
+        }
+        Image {
+            y: 156 * root.u;
+            width: 32 * root.u;
+            height: self.width;
+            colorize: BenchState.accent;
+            source: BenchState.muted ? @image-url("icons/VolumeOffRounded.svg") : @image-url("icons/VolumeUpRounded.svg");
+        }
+        TouchArea {
+            property <int> start;
+            property <bool> dragged;
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down {
+                    self.start = BenchState.volume;
+                    self.dragged = false;
+                }
+                if e.kind == PointerEventKind.cancel { self.dragged = true; }
+            }
+            moved => {
+                if self.pressed && abs(self.pressed-y - self.mouse-y) > 4 * root.u {
+                    self.dragged = true;
+                }
+                if self.pressed && self.dragged {
+                    BenchState.volume = clamp(self.start + round((self.pressed-y - self.mouse-y) / (2 * root.u)), 0, 100);
+                }
+            }
+            clicked => { if !self.dragged { BenchState.muted = !BenchState.muted; } }
+        }
+    }
+    Caption {
+        x: 0;
+        y: 280 * root.u;
+        width: 328 * root.u;
+        height: 36 * root.u;
+        text: "Slide up or down · Tap to mute";
+        font-size: 18 * root.u;
+    }
+    HorizontalLayout {
+        x: 355 * root.u;
+        y: 16 * root.u;
+        width: parent.width - self.x;
+        height: 83 * root.u;
+        spacing: 12 * root.u;
+        Action {
+            u: root.u;
+            icon: @image-url("icons/HomeOutlined.svg");
+            label: "Home";
+            hit => { BenchState.button("home"); }
+        }
+        Action {
+            u: root.u;
+            icon: @image-url("icons/MicNoneOutlined.svg");
+            label: "Hold Siri";
+            selected: true;
+            down => { BenchState.command(BenchCommand.voice-down); }
+            up => { BenchState.command(BenchCommand.voice-up); }
+            cancel => { BenchState.command(BenchCommand.voice-cancel); }
+        }
+        Action {
+            u: root.u;
+            icon: @image-url("icons/SwapHoriz.svg");
+            label: "Switch";
+            hit => { BenchState.button("cycleSession"); }
+        }
+    }
+    HorizontalLayout {
+        x: 355 * root.u;
+        y: 111 * root.u;
+        width: parent.width - self.x;
+        height: 83 * root.u;
+        spacing: 12 * root.u;
+        Action {
+            u: root.u;
+            icon: @image-url("icons/SkipPrevious.svg");
+            hit => { BenchState.button("prev"); }
+        }
+        Action {
+            u: root.u;
+            icon: @image-url("icons/PlayArrow.svg");
+            label: "Play / pause";
+            hit => { BenchState.button("playPause"); }
+        }
+        Action {
+            u: root.u;
+            icon: @image-url("icons/SkipNext.svg");
+            hit => { BenchState.button("next"); }
+        }
+    }
+    Rectangle {
+        x: 355 * root.u;
+        y: 207 * root.u;
+        width: parent.width - self.x;
+        height: 110 * root.u;
+        border-radius: 20 * root.u;
+        background: BenchState.surface;
+        Caption {
+            y: 13 * root.u;
+            height: 33 * root.u;
+            width: parent.width;
+            text: "Input preview · No audio or phone commands";
+            font-size: 17 * root.u;
+        }
+        Caption {
+            y: 46 * root.u;
+            height: 50 * root.u;
+            width: parent.width - 20 * root.u;
+            text: BenchState.event;
+            color: BenchState.accent;
+            font-size: 25 * root.u;
+        }
+    }
+}
+
+component Retention inherits Rectangle {
+    in property <length> u;
+    Rectangle {
+        x: 0;
+        y: 12 * root.u;
+        width: 362 * root.u;
+        height: 305 * root.u;
+        background: BenchState.surface;
+        border-radius: 24 * root.u;
+        Image {
+            width: 44 * root.u;
+            height: self.width;
+            y: 35 * root.u;
+            source: @image-url("icons/PowerSettingsNewOutlined.svg");
+            colorize: BenchState.accent;
+        }
+        Caption {
+            width: parent.width;
+            y: 87 * root.u;
+            height: 97 * root.u;
+            text: "1:00";
+            font-size: 76 * root.u;
+            color: BenchState.ink;
+        }
+        Caption {
+            width: parent.width;
+            y: 192 * root.u;
+            height: 35 * root.u;
+            text: "Radio-off delay";
+            font-size: 23 * root.u;
+        }
+        Caption {
+            width: parent.width;
+            y: 242 * root.u;
+            height: 35 * root.u;
+            text: "Power stays on during this test";
+            font-size: 18 * root.u;
+            color: BenchState.accent;
+        }
+    }
+    VerticalLayout {
+        x: 388 * root.u;
+        y: 12 * root.u;
+        width: parent.width - self.x;
+        height: 305 * root.u;
+        spacing: 13 * root.u;
+        Action {
+            u: root.u;
+            solid: true;
+            icon: @image-url("icons/RadioOutlined.svg");
+            label: "Simulate radio off";
+            height: 72 * root.u;
+            hit => { BenchState.command(BenchCommand.full-minute); }
+        }
+        Action {
+            u: root.u;
+            icon: @image-url("icons/AccessTime.svg");
+            label: "Start 25 seconds late";
+            height: 72 * root.u;
+            hit => { BenchState.command(BenchCommand.late); }
+        }
+        Action {
+            u: root.u;
+            icon: @image-url("icons/LinkOutlined.svg");
+            label: "Start without timing data";
+            height: 72 * root.u;
+            hit => { BenchState.command(BenchCommand.unknown); }
+        }
+        Caption {
+            height: 50 * root.u;
+            width: parent.width;
+            text: "Tap Radio on in the banner to cancel.";
+            font-size: 18 * root.u;
+        }
+    }
+}
+
+component Diagnostics inherits Rectangle {
+    in property <length> u;
+    VerticalLayout {
+        x: 0;
+        y: 15 * root.u;
+        width: parent.width;
+        height: 300 * root.u;
+        spacing: 15 * root.u;
+        HorizontalLayout {
+            spacing: 15 * root.u;
+            Metric { u: root.u; label: "LIVI build"; value: BenchState.version; icon: @image-url("icons/InfoOutlined.svg"); }
+            Metric { u: root.u; label: "System uptime"; value: BenchState.uptime; icon: @image-url("icons/AccessTime.svg"); }
+            Metric { u: root.u; label: "CPU"; value: BenchState.temperature; icon: @image-url("icons/MemoryOutlined.svg"); }
+        }
+        HorizontalLayout {
+            spacing: 15 * root.u;
+            Metric { u: root.u; label: "Display"; value: BenchState.display; icon: @image-url("icons/SettingsInputHdmiOutlined.svg"); }
+            Metric { u: root.u; label: "Bluetooth"; value: BenchState.radio; icon: @image-url("icons/BluetoothOutlined.svg"); }
+            Metric { u: root.u; label: "USB Link"; value: BenchState.link; icon: @image-url("icons/CableOutlined.svg"); }
+        }
+    }
+}
+
+component TabButton inherits Action {
+    in property <BenchPage> target;
+    selected: BenchState.page == root.target;
+    hit => {
+        BenchState.command(BenchCommand.voice-cancel);
+        BenchState.page = root.target;
+        BenchState.command(BenchCommand.tick);
+    }
+}
+
+export component BenchPanel inherits Rectangle {
+    property <length> unit: min(self.width / 1000, self.height / 540);
+    background: BenchState.ground;
+    TouchArea {
+        scroll-event(e) => { accept }
+    }
+    Timer {
+        interval: BenchState.page == BenchPage.drive && BenchState.playing && BenchState.feed ? 100ms : 1s;
+        running: true;
+        triggered => { BenchState.command(BenchCommand.tick); }
+    }
+    content := Rectangle {
+        width: 920 * root.unit;
+        height: 492 * root.unit;
+        Image {
+            x: 0;
+            y: 10 * root.unit;
+            width: 39 * root.unit;
+            height: self.width;
+            colorize: BenchState.accent;
+            source: @image-url("icons/DirectionsCarOutlined.svg");
+        }
+        Caption {
+            x: 54 * root.unit;
+            y: 0;
+            height: 58 * root.unit;
+            text: "LIVI Bench";
+            font-size: 29 * root.unit;
+            font-weight: 700;
+            color: BenchState.ink;
+        }
+        Rectangle {
+            x: 226 * root.unit;
+            y: 12 * root.unit;
+            width: 145 * root.unit;
+            height: 34 * root.unit;
+            border-radius: 17 * root.unit;
+            background: BenchState.active;
+            Caption {
+                text: BenchState.page == BenchPage.system ? "LIVE STATUS" : "SIMULATION";
+                font-size: 14 * root.unit;
+                letter-spacing: 1.5 * root.unit;
+                font-weight: 700;
+                color: BenchState.accent;
+            }
+        }
+        Action {
+            x: parent.width - self.width;
+            y: 0;
+            width: 66 * root.unit;
+            height: 58 * root.unit;
+            u: root.unit;
+            icon: @image-url("icons/Close.svg");
+            hit => { BenchState.command(BenchCommand.close); }
+        }
+        Rectangle {
+            x: 0;
+            y: 73 * root.unit;
+            width: parent.width;
+            height: 336 * root.unit;
+            if BenchState.page == BenchPage.drive: Drive { u: root.unit; }
+            if BenchState.page == BenchPage.controls: InputPad { u: root.unit; }
+            if BenchState.page == BenchPage.radio: Retention { u: root.unit; }
+            if BenchState.page == BenchPage.system: Diagnostics { u: root.unit; }
+        }
+        HorizontalLayout {
+            x: 0;
+            y: 423 * root.unit;
+            width: parent.width;
+            height: 69 * root.unit;
+            spacing: 12 * root.unit;
+            TabButton { u: root.unit; label: "Drive"; icon: @image-url("icons/SpeedOutlined.svg"); target: BenchPage.drive; }
+            TabButton { u: root.unit; label: "Controls"; icon: @image-url("icons/TuneOutlined.svg"); target: BenchPage.controls; }
+            TabButton { u: root.unit; label: "Power"; icon: @image-url("icons/PowerSettingsNewOutlined.svg"); target: BenchPage.radio; }
+            TabButton { u: root.unit; label: "System"; icon: @image-url("icons/MemoryOutlined.svg"); target: BenchPage.system; }
+        }
+    }
+}
+
+export component RadioBanner inherits Rectangle {
+    background: #101c28;
+    border-radius: 23px;
+    border-width: 1px;
+    border-color: #35495d;
+    TouchArea {
+        scroll-event(e) => { accept }
+    }
+    Timer {
+        running: true;
+        interval: 100ms;
+        triggered => { BenchState.command(BenchCommand.tick); }
+    }
+    Image {
+        x: 17px;
+        width: 26px;
+        height: self.width;
+        source: @image-url("icons/AccessTime.svg");
+        colorize: #61e4cc;
+    }
+    Caption {
+        x: 55px;
+        y: 6px;
+        width: root.width - 176px;
+        height: 21px;
+        text: BenchState.expired ? "SIMULATION ENDED" : "RADIO OFF  ·  TEST";
+        color: #b3c6d5;
+        font-size: 13px;
+        letter-spacing: 0.75px;
+        horizontal-alignment: left;
+    }
+    Caption {
+        x: 55px;
+        y: 25px;
+        width: root.width - 176px;
+        height: 32px;
+        text: BenchState.countdown;
+        font-size: root.width < 370px ? 16px : 20px;
+        color: white;
+        horizontal-alignment: left;
+    }
+    Rectangle {
+        x: parent.width - 114px;
+        width: 105px;
+        height: 48px;
+        border-radius: 16px;
+        background: tap.pressed ? #39af9e : #61e4cc;
+        Caption { text: BenchState.expired ? "Done" : "Radio on"; font-size: 18px; color: #052923; }
+        tap := TouchArea { clicked => { BenchState.command(BenchCommand.cancel); } }
+    }
+}

@@ -4,6 +4,8 @@
 
 #[cfg(not(in_process))]
 mod app;
+#[cfg(all(target_os = "linux", winit))]
+mod bench_ui;
 #[cfg(not(in_process))]
 mod bundle;
 pub mod clock;
@@ -763,6 +765,11 @@ pub fn run(
     touch_ui::wire(&ui, &client);
     video_ui::wire(&ui, &client);
     wire(&ui, &client);
+    #[cfg(all(target_os = "linux", winit))]
+    if std::env::var("LIVI_BENCH").as_deref() == Ok("1") {
+        let source = client.clone();
+        bench_ui::wire(&ui, move || bench_ui::inputs(&source.mirror()));
+    }
     if let Some(state) = fixture {
         let mut mirror = client.mirror();
         *mirror = Mirror::new(State::filled(state));

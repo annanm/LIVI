@@ -576,6 +576,17 @@ pub fn key(
     down: bool,
     repeat: bool,
 ) -> bool {
+    #[cfg(all(target_os = "linux", winit))]
+    if crate::bench_ui::preview_key(
+        ui,
+        || crate::bench_ui::inputs(&client.mirror()),
+        code,
+        printed,
+        down,
+        repeat,
+    ) {
+        return true;
+    }
     ui.invoke_wake_nav();
     if crate::settings_ui::capturing() {
         if down && !repeat {
@@ -623,6 +634,11 @@ pub fn key(
 }
 
 pub fn from_core(ui: &AppWindow, client: &Client, name: &str) {
+    // Named navigation bypasses key(). Keep it off the page hidden by Bench.
+    #[cfg(all(target_os = "linux", winit))]
+    if ui.global::<crate::BenchState>().get_shown() {
+        return;
+    }
     let config = client.mirror().json["config"].clone();
     let Some(code) = code_for(name, &config) else {
         return;
@@ -652,7 +668,7 @@ fn video_steered(ui: &AppWindow, code: &str, config: &serde_json::Value, repeat:
     steered
 }
 
-fn unbound_media(code: &str) -> Option<(Pressed, MediaControl)> {
+pub(crate) fn unbound_media(code: &str) -> Option<(Pressed, MediaControl)> {
     Some(match code {
         "MediaPlayPause" => (Pressed::Play, MediaControl::PlayPause),
         "MediaPlay" => (Pressed::Play, MediaControl::Play),

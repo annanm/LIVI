@@ -7,6 +7,8 @@ import "fonts/Roboto-400.ttf";
 import "fonts/Roboto-500.ttf";
 import "fonts/Roboto-700.ttf";
 import { Theme, Ui } from "theme.slint";
+import { BenchPanel, RadioBanner, BenchState, BenchCommand, BenchPage } from "bench.slint";
+export { BenchState, BenchCommand, BenchPage }
 import { Focus, FocusZone } from "focus.slint";
 import { Nav, Page, PhoneState, TabData } from "nav.slint";
 import { MediaPage, MediaSource, MediaText, Press, DabState, StationData, SourceData } from "media.slint";
@@ -83,6 +85,13 @@ export component AppWindow inherits Window {
 
     property <bool> nav-hidden: (root.page == Page.projection && root.phone == PhoneState.streaming) || (root.page == Page.media && root.local-video);
     property <bool> nav-asleep;
+    property <bool> block-bench: root.phone != PhoneState.none || root.page == Page.camera ||
+        root.page == Page.interaction || root.local-video || TouchCalibrationState.active;
+    changed block-bench => {
+        if self.block-bench && (BenchState.shown || BenchState.banner) {
+            BenchState.command(BenchCommand.close);
+        }
+    }
 
     public function wake-nav() {
         root.nav-asleep = false;
@@ -159,6 +168,7 @@ export component AppWindow inherits Window {
         width: root.nav-hidden ? root.content-width : root.area-width;
         height: root.nav-hidden ? root.content-height : root.area-height;
         if !root.right-hand && !root.nav-hidden: Nav {
+            bench-access: BenchState.enabled && !root.block-bench;
             tabs: root.tabs;
             active: root.page;
             phone: root.phone;
@@ -255,6 +265,7 @@ export component AppWindow inherits Window {
             }
         }
         if root.right-hand && !root.nav-hidden: Nav {
+            bench-access: BenchState.enabled && !root.block-bench;
             tabs: root.tabs;
             active: root.page;
             phone: root.phone;
@@ -277,6 +288,18 @@ export component AppWindow inherits Window {
         window-width: root.area-width;
         x: root.area-left + root.area-width - self.width - 16px;
         y: root.area-top + 16px;
+    }
+    if BenchState.enabled && !root.block-bench && BenchState.shown: BenchPanel {
+        x: root.area-left;
+        y: root.area-top;
+        width: root.area-width;
+        height: root.area-height;
+    }
+    if BenchState.enabled && !root.block-bench && BenchState.banner: RadioBanner {
+        x: root.area-left + (root.area-width - self.width) / 2;
+        y: root.area-top + root.area-height - self.height - 12px;
+        width: min(root.area-width - 16px, 460px);
+        height: 64px;
     }
     if TouchCalibrationState.active: TouchCalibration {
         width: root.width;

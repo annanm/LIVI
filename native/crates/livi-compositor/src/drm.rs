@@ -11,17 +11,19 @@ use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 
-use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmEvent, DrmNode};
+use smithay::backend::drm::{
+    DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode,
+};
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, ButtonState, Event, InputEvent, KeyState, KeyboardKeyEvent,
     PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
-use smithay::backend::renderer::element::Kind as ElementKind;
 use smithay::backend::renderer::element::memory::{
     MemoryRenderBuffer, MemoryRenderBufferRenderElement,
 };
+use smithay::backend::renderer::element::{Element, Kind as ElementKind};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
@@ -50,10 +52,23 @@ mod modes;
 use libinput::*;
 use modes::*;
 
-type Surface =
-    DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
+// Smithay returns the queued frame's tag when that particular flip completes.
+// A blank modeset, cursor update or video plane on its own must never qualify.
+type Surface = DrmCompositor<
+    GbmAllocator<DrmDeviceFd>,
+    GbmFramebufferExporter<DrmDeviceFd>,
+    Option<u64>,
+    DrmDeviceFd,
+>;
+
+pub(crate) fn monotonic_us() -> u64 {
+    smithay::utils::Clock::<smithay::utils::Monotonic>::new()
+        .now()
+        .as_micros()
+}
 
 pub struct DrmState {
+    first_ui_seen: bool,
     session: LibSeatSession,
     libinput: Libinput,
     device: DrmDevice,
@@ -176,10 +191,13 @@ fn start(
     state.renderer = Some(renderer);
 
     handle
-        .insert_source(notifier, |event, _, state: &mut LiviState| match event {
-            DrmEvent::VBlank(crtc) => vblank(state, crtc),
-            DrmEvent::Error(e) => log::error!("display: {e}"),
-        })
+        .insert_source(
+            notifier,
+            |event, metadata, state: &mut LiviState| match event {
+                DrmEvent::VBlank(crtc) => vblank(state, crtc, metadata.as_ref()),
+                DrmEvent::Error(e) => log::error!("display: {e}"),
+            },
+        )
         .map_err(|e| e.error)?;
 
     let udev = UdevBackend::new(&seat)?;
@@ -209,6 +227,7 @@ fn start(
     let connectors = connectors(&device, false);
     log::info!("driving the displays directly on seat {seat}");
     Ok(DrmState {
+        first_ui_seen: false,
         session,
         libinput,
         device,
@@ -883,15 +902,51 @@ fn session_event(state: &mut LiviState, event: SessionEvent) {
     }
 }
 
-fn vblank(state: &mut LiviState, crtc: crtc::Handle) {
+// Keep the wire format stable for the optional boot collector. A realtime
+// stamp cannot be compared to the Linux monotonic queue and callback clocks.
+fn ui_frame_marker(
+    connector: &str,
+    queue_us: u64,
+    time: Option<&DrmEventTime>,
+    done_us: u64,
+    invocation: Option<&str>,
+) -> String {
+    let flip_us = match time {
+        Some(DrmEventTime::Monotonic(t)) => t.as_micros(),
+        _ => 0,
+    };
+    let invocation = invocation
+        .filter(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or("-");
+    format!(
+        "first-ui-frame connector={connector} queue_us={queue_us} flip_us={flip_us} done_us={done_us} invocation={invocation}"
+    )
+}
+
+fn vblank(state: &mut LiviState, crtc: crtc::Handle, metadata: Option<&DrmEventMetadata>) {
     let Some(drm) = state.drm.as_mut() else {
         return;
     };
     let Some(output) = drm.outputs.iter_mut().find(|o| o.crtc == crtc) else {
         return;
     };
-    if let Err(e) = output.surface.frame_submitted() {
-        log::error!("frame not submitted: {e}");
+    match output.surface.frame_submitted() {
+        Ok(Some(Some(queue_us))) if !drm.first_ui_seen => {
+            let done_us = monotonic_us();
+            drm.first_ui_seen = true;
+            log::info!(
+                "{}",
+                ui_frame_marker(
+                    &output.connector,
+                    queue_us,
+                    metadata.map(|m| &m.time),
+                    done_us,
+                    std::env::var("INVOCATION_ID").ok().as_deref(),
+                )
+            );
+        }
+        Ok(_) => {}
+        Err(e) => log::error!("frame not submitted: {e}"),
     }
     output.frame_pending = false;
     if output.needs_redraw {
@@ -953,6 +1008,8 @@ pub fn render(state: &mut LiviState, screen_idx: usize) {
             ElementKind::Cursor,
         ) {
             parts.elements.insert(0, LiviElement::Deco(element));
+            parts.ui.start += 1;
+            parts.ui.end += 1;
         }
     }
     let Some(output) = drm.outputs.iter_mut().find(|o| o.screen_idx == screen_idx) else {
@@ -960,7 +1017,10 @@ pub fn render(state: &mut LiviState, screen_idx: usize) {
     };
     output.needs_redraw = false;
     let clear = parts.clear;
-    let elements = match crate::render::calibrated(renderer, parts, output.logical()) {
+    if screen_idx != 0 || drm.first_ui_seen {
+        parts.ui = 0..0;
+    }
+    let (elements, ui) = match crate::render::calibrated(renderer, parts, output.logical()) {
         Ok(elements) => elements,
         Err(e) => {
             log::error!("calibration failed: {e}");
@@ -987,7 +1047,11 @@ pub fn render(state: &mut LiviState, screen_idx: usize) {
                 );
                 output.direct = direct;
             }
-            match output.surface.queue_frame(()) {
+            // Skip fully occluded UI elements even if the scene contains them.
+            let measure = elements[ui]
+                .iter()
+                .any(|e| frame.states.element_was_presented(e.id().clone()));
+            match output.surface.queue_frame(measure.then(monotonic_us)) {
                 Ok(()) => true,
                 Err(e) => {
                     log::error!("display flip: {e}");

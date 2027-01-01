@@ -165,3 +165,36 @@ fn the_calibration_works_in_screen_space() {
         (12.0, 34.0)
     );
 }
+
+#[test]
+fn first_ui_marker_keeps_the_observed_monotonic_time_even_if_late() {
+    use super::{DrmEventTime, ui_frame_marker};
+    use std::time::Duration;
+
+    let id = "0123456789abcdef0123456789abcdef";
+    let stamp = DrmEventTime::Monotonic(Duration::from_micros(3_000_438));
+    assert_eq!(
+        ui_frame_marker("DSI-1", 2_990_000, Some(&stamp), 3_000_000, Some(id)),
+        "first-ui-frame connector=DSI-1 queue_us=2990000 flip_us=3000438 done_us=3000000 invocation=0123456789abcdef0123456789abcdef"
+    );
+}
+
+#[test]
+fn first_ui_marker_omits_realtime_and_untrusted_invocation_data() {
+    use super::{DrmEventTime, ui_frame_marker};
+    use std::time::SystemTime;
+
+    let stamp = DrmEventTime::Realtime(SystemTime::UNIX_EPOCH);
+    for time in [None, Some(&stamp)] {
+        for invocation in [
+            None,
+            Some("bad\nline"),
+            Some("x23456789abcdef0123456789abcdef0"),
+        ] {
+            assert_eq!(
+                ui_frame_marker("HDMI-A-1", 123, time, 456, invocation),
+                "first-ui-frame connector=HDMI-A-1 queue_us=123 flip_us=0 done_us=456 invocation=-"
+            );
+        }
+    }
+}

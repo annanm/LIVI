@@ -14,6 +14,9 @@ to use this release channel and recognize the published `.AppImage` filename on 
 Both the in-app updater and the phone page at `http://livi.local` check this fork on Linux ARM64.
 Leave **Nightly** off. LIVI Link firmware and other platforms keep their upstream defaults.
 
+The local [LIVI Bench preview](docs/bench.md) adds an optional touch simulator and measures
+the first main display frame. The 11.1.0 release asset does not include these changes.
+
 Use the fork's AppImage to join this channel. The upstream installer below defaults to upstream releases
 and can replace custom kiosk settings. For a fresh installation from this checkout, set
 `LIVI_REPO=annanm/LIVI` and `LIVI_INSTALLER_BRANCH=pi-stable` in the installer's environment and choose **release**.

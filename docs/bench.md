@@ -1,0 +1,42 @@
+# LIVI Bench
+
+Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI)
+
+This 31 December 2026 development build adds an optional preview to the Linux desktop UI and a first-frame marker to the direct display compositor. The released 11.1.0 AppImage is unchanged.
+
+## Trying the preview
+
+Set `LIVI_BENCH=1` in the environment of the modified Linux UI or its launching service. Start LIVI normally with the phone disconnected. On the dashboard, tap to wake the sidebar if needed. **Hold the sidebar clock for 0.8 seconds.** A short tap or a drag leaves the page alone. Use the close button, Escape or the mapped Back key to return. The panel and test banner dismiss when a phone session connects, a camera or interaction opens, touch calibration starts or local video takes over. No extra launch screen is shown.
+
+| Tab      | What to try                                                                                                                                                                                                                                                                                                                             |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Drive    | Start in the configured speed unit. Pause a synthetic drive, change units, switch day and night colors, then drop and restore the feed. Unknown readings show dashes. The normal dashboard conversion functions read a separate set of simulated VSS signals. Nothing is published to the car.                                          |
+| Controls | Press Home, hold and release Siri, or try the transport buttons. A mapped keyboard can drive this view. Unbound media keys show LIVI’s fallback action. Unbound volume keys demonstrate only the dial. Slide vertically on the dial and tap to mute. The display shows the resolved key or hold time. Levels stay local to the preview. |
+| Power    | Simulate radio loss for one minute. Select the 25-second late start to begin at 35 seconds. Without a trusted elapsed time the banner shows **Time unknown** until the simulated controller expires. Tap **Radio on** to cancel. Expiry leaves the computer running.                                                                    |
+| System   | Read the UI build version, Linux uptime, CPU temperature, physical window size, Bluetooth adapter count and USB Link detection. Detection alone does not establish a working projection or audio path.                                                                                                                                  |
+
+The simulator has no GPIO, power, vehicle, audio, Bluetooth or pairing commands. Its keyboard preview operates on UI key events. While the panel is open, navigation keys forwarded by the core cannot change the page behind it. System shortcuts, separate input drivers and device firmware can still act independently. Use it while parked. The application’s normal Quit, Restart and software update paths remain separate.
+
+## Measuring startup
+
+On direct DRM output, `compositor.log` records these microsecond timestamps from Linux's monotonic clock. The markers work with the preview off.
+
+- `first-control` records the socket listener and first accepted client. The difference includes client retry and service dispatch time.
+- `first-ui-frame` records the queue attempt, kernel display flip and successful completion callback. It travels with the submitted frame and counts presented UI elements on the main output. A video-only frame, a cursor or an initial blank modeset cannot qualify. A fully transparent GPU buffer can still count as a UI surface.
+
+The systemd invocation identifies one service start. A compositor restart within that service can keep the same ID. Outside systemd the ID can be `-`. The core opens a fresh compositor log when it launches the compositor. Save the log before restarting LIVI. Check the service lifetime, UI launch count and output connector before comparing results.
+
+Use a kernel flip timestamp only when it is nonzero and lies between queue and callback. Keep the callback as a separate upper bound otherwise. The marker measures a display transaction. It does not measure panel light, a completed page layout, working touch or projection video.
+
+## Local Linux checks
+
+Use the repository’s Linux build dependencies and stable Rust toolchain. Run `dprint check` from the repository root. From `native/`, use the [contribution checks](../CONTRIBUTING.md) and build the two binaries.
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --locked --release -p livi-ui -p livi-compositor
+```
+
+The offscreen UI test drives the real Slint component with synthetic touch and key events and a simulated clock. It checks that the panel intercepts scroll and navigation events, that a phone connection cancels the clock hold and that the test core receives no messages after its initial handshake. The compositor tests verify the marker format and clock handling. Actual display completion needs a DRM output. To inspect renders set `LIVI_BENCH_TEST_DIR` to an empty directory before running the UI tests. The System screenshot uses fixture data for peripheral detection.

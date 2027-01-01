@@ -5,13 +5,13 @@
 use livi_output_proto::profile;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::element::Id;
 use smithay::backend::renderer::element::Kind as ElementKind;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
 use smithay::backend::renderer::element::texture::TextureRenderElement;
+use smithay::backend::renderer::element::{Element, Id};
 use smithay::backend::renderer::gles::element::TextureShaderElement;
 use smithay::backend::renderer::gles::{
     GlesRenderer, GlesTexProgram, GlesTexture, Uniform, UniformName, UniformType, UniformValue,
@@ -481,7 +481,9 @@ pub fn surface_under(
     found.into_inner()
 }
 
-fn collect_elements(state: &mut LiviState, screen_idx: usize) -> Vec<LiviElement> {
+type DisplayElements = (Vec<LiviElement>, std::ops::Range<usize>);
+
+fn collect_elements(state: &mut LiviState, screen_idx: usize) -> DisplayElements {
     let s = &state.screens[screen_idx];
     let (sx, sw, sh) = (s.x, s.width, s.height);
     let fullscreen = s.fullscreen;
@@ -553,6 +555,7 @@ fn collect_elements(state: &mut LiviState, screen_idx: usize) -> Vec<LiviElement
     }
 
     let renderer = state.renderer.as_mut().unwrap();
+    let before_ui = elements.len();
     for t in state
         .toplevels
         .iter()
@@ -572,6 +575,7 @@ fn collect_elements(state: &mut LiviState, screen_idx: usize) -> Vec<LiviElement
         );
     }
 
+    let ui = before_ui..elements.len();
     elements.extend(blurred(state, screen_idx));
     let renderer = state.renderer.as_mut().unwrap();
     for &vi in state.video_order.iter().rev() {
@@ -596,11 +600,13 @@ fn collect_elements(state: &mut LiviState, screen_idx: usize) -> Vec<LiviElement
     }
 
     let _ = (sh, TITLEBAR_H);
-    elements
+    (elements, ui)
 }
 
 pub struct FrameParts {
     pub elements: Vec<LiviElement>,
+    /// UI candidates only, excluding the cursor, video, dialogs and clear surfaces.
+    pub ui: std::ops::Range<usize>,
     pub clear: Color32F,
     pub cal: Option<GlesTexProgram>,
     pub table: Option<crate::cal::Table>,
@@ -642,7 +648,7 @@ pub fn frame_parts(state: &mut LiviState, screen_idx: usize) -> FrameParts {
             [0.0, 0.0, 0.0, 1.0]
         }
     };
-    let elements = collect_elements(state, screen_idx);
+    let (elements, ui) = collect_elements(state, screen_idx);
     let table = profile_table(state, screen_idx);
     let cal = &state.screens[screen_idx].cal;
     let program = if table.is_some() || (cal.active && !cal.in_lut) {
@@ -690,6 +696,7 @@ pub fn frame_parts(state: &mut LiviState, screen_idx: usize) -> FrameParts {
     ];
     FrameParts {
         elements,
+        ui,
         clear: Color32F::new(backdrop[0], backdrop[1], backdrop[2], backdrop[3]),
         cal: program,
         table,
@@ -790,28 +797,37 @@ fn composed(
     renderer: &mut GlesRenderer,
     parts: &FrameParts,
     size: (i32, i32),
-) -> Result<GlesTexture, Box<dyn std::error::Error>> {
+) -> Result<(GlesTexture, bool), Box<dyn std::error::Error>> {
     let mut tex: GlesTexture =
         Offscreen::<GlesTexture>::create_buffer(renderer, Fourcc::Abgr8888, size.into())?;
     let mut tracker = OutputDamageTracker::new(size, 1.0, Transform::Normal);
     let mut fb = Bind::<GlesTexture>::bind(renderer, &mut tex)?;
-    tracker.render_output::<LiviElement, _>(renderer, &mut fb, 0, &parts.elements, parts.clear)?;
+    let result = tracker.render_output::<LiviElement, _>(
+        renderer,
+        &mut fb,
+        0,
+        &parts.elements,
+        parts.clear,
+    )?;
+    let ui = parts.elements[parts.ui.clone()]
+        .iter()
+        .any(|e| result.states.element_was_presented(e.id().clone()));
     drop(fb);
     if let Some(table) = parts.table {
         crate::cal::bind(renderer, table.texture)?;
     }
-    Ok(tex)
+    Ok((tex, ui))
 }
 
 pub fn calibrated(
     renderer: &mut GlesRenderer,
     parts: FrameParts,
     size: (i32, i32),
-) -> Result<Vec<LiviElement>, Box<dyn std::error::Error>> {
+) -> Result<DisplayElements, Box<dyn std::error::Error>> {
     let Some(program) = parts.cal.clone() else {
-        return Ok(parts.elements);
+        return Ok((parts.elements, parts.ui));
     };
-    let tex = composed(renderer, &parts, size)?;
+    let (tex, ui) = composed(renderer, &parts, size)?;
     let texture = TextureRenderElement::from_static_texture(
         Id::new(),
         renderer.context_id(),
@@ -825,11 +841,12 @@ pub fn calibrated(
         None,
         ElementKind::Unspecified,
     );
-    Ok(vec![LiviElement::Shaded(TextureShaderElement::new(
+    let elements = vec![LiviElement::Shaded(TextureShaderElement::new(
         texture,
         program,
         parts.uniforms,
-    ))])
+    ))];
+    Ok((elements, 0..usize::from(ui)))
 }
 
 fn render_calibrated<T>(
@@ -844,7 +861,7 @@ where
     GlesRenderer: Bind<T>,
 {
     let (w, h) = size;
-    let tex = composed(renderer, parts, size)?;
+    let (tex, _) = composed(renderer, parts, size)?;
     let mut fb = renderer.bind(target)?;
     let mut frame = renderer.render(&mut fb, smithay::utils::Size::from((w, h)), transform)?;
     let full = Rectangle::<i32, smithay::utils::Physical>::new((0, 0).into(), (w, h).into());

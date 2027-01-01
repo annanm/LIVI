@@ -4,6 +4,7 @@
 
 import { Theme, Ui } from "theme.slint";
 import { Focus } from "focus.slint";
+import { BenchState, BenchCommand } from "bench.slint";
 
 export enum Page { projection, media, dashboard, camera, settings, interaction }
 
@@ -63,6 +64,7 @@ export component Nav inherits Rectangle {
     in property <string> clock;
     in property <bool> right-hand;
     in property <bool> asleep;
+    in property <bool> bench-access;
     callback select(Page);
 
     property <bool> clock-shown: Ui.show-clock && root.clock != "";
@@ -83,6 +85,31 @@ export component Nav inherits Rectangle {
                 color: Theme.text;
                 font-size: Ui.xs-icons ? 16px : 20px;
                 font-weight: 500;
+            }
+            if root.bench-access && root.clock-shown && !root.asleep: TouchArea {
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        hold.start();
+                        hold.restart();
+                    } else if e.kind == PointerEventKind.cancel || e.kind == PointerEventKind.up {
+                        hold.stop();
+                    }
+                }
+                moved => {
+                    if abs(self.mouse-x - self.pressed-x) > 12px || abs(self.mouse-y - self.pressed-y) > 12px {
+                        hold.stop();
+                    }
+                }
+                hold := Timer {
+                    interval: 800ms;
+                    running: false;
+                    triggered => {
+                        self.stop();
+                        if root.bench-access && root.clock-shown && !root.asleep {
+                            BenchState.command(BenchCommand.open);
+                        }
+                    }
+                }
             }
         }
         for tab[i] in root.tabs: Tab {
