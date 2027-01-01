@@ -3,8 +3,78 @@
 // Additional terms: see NOTICE
 
 use super::{
-    Offered, assign, calibrated, choose, panel_id, panel_name, size_of, timing_mm, wl_output_in,
+    FirstUiRetry, Offered, assign, calibrated, choose, panel_id, panel_name, size_of, timing_mm,
+    wl_output_in,
 };
+use std::time::{Duration, Instant};
+
+#[test]
+fn first_ui_retries_back_off_and_throttle_logs() {
+    let mut retry = FirstUiRetry::default();
+    assert!(!retry.ready(false, false));
+    let now = Instant::now();
+    for attempt in 1..=40 {
+        let delay = [16, 64, 192, 1000, 2000]
+            .get(attempt - 1)
+            .copied()
+            .unwrap_or(5000);
+        let log = matches!(attempt, 1..=6 | 8 | 16 | 32);
+        assert_eq!(retry.schedule(now), (delay, log));
+        assert_eq!(retry.deadline, Some(now + Duration::from_millis(delay)));
+        retry.deadline = Some(now);
+        assert!(!retry.ready(true, false));
+        assert!(!retry.ready(true, true));
+        assert!(retry.ready(false, false));
+        retry.begin();
+        assert!(!retry.ready(false, false));
+    }
+    retry.attempts = u32::MAX;
+    assert_eq!(retry.schedule(now), (5000, false));
+}
+
+#[test]
+fn a_slow_pending_flip_warns_once_and_blocks_new_frames() {
+    let mut retry = FirstUiRetry::default();
+    for (ui, warning) in [
+        (false, "initial flip pending for two seconds"),
+        (true, "first UI flip pending for two seconds"),
+    ] {
+        retry.queued(0, ui);
+        assert_eq!(retry.pending_warning(), None);
+        retry.warn_at.as_mut().unwrap().0 = Instant::now();
+        assert_eq!(retry.pending_warning(), Some(warning));
+        assert_eq!(retry.pending_warning(), None);
+    }
+    assert!(!retry.ready(true, true));
+    assert!(!retry.ready(true, false));
+    assert!(!retry.ready(false, false));
+}
+
+#[test]
+fn pending_warnings_only_cover_startup_on_the_main_output() {
+    let mut retry = FirstUiRetry::default();
+    retry.queued(1, false);
+    assert!(retry.warn_at.is_none());
+    retry.queued(0, false);
+    assert!(retry.warn_at.is_some());
+    retry.begin();
+    assert!(retry.warn_at.is_none());
+    retry.presented = true;
+    retry.queued(0, true);
+    assert!(retry.warn_at.is_none());
+}
+
+#[test]
+fn an_earlier_redraw_consumes_the_first_ui_retry() {
+    let mut retry = FirstUiRetry::default();
+    let later = Instant::now() + Duration::from_secs(60);
+    assert_eq!(retry.schedule(later), (16, true));
+    assert!(!retry.ready(false, false));
+    assert!(retry.ready(false, true));
+    retry.begin();
+    assert_eq!(retry.deadline, None);
+    assert!(!retry.ready(false, false));
+}
 
 fn mode(w: u16, h: u16, refresh: u32, preferred: bool) -> Offered {
     Offered {
@@ -169,7 +239,6 @@ fn the_calibration_works_in_screen_space() {
 #[test]
 fn first_ui_marker_keeps_the_observed_monotonic_time_even_if_late() {
     use super::{DrmEventTime, ui_frame_marker};
-    use std::time::Duration;
 
     let id = "0123456789abcdef0123456789abcdef";
     let stamp = DrmEventTime::Monotonic(Duration::from_micros(3_000_438));

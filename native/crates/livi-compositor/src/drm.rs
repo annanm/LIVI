@@ -3,7 +3,7 @@
 // Additional terms: see NOTICE
 
 use std::collections::{BTreeSet, HashMap};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::format::FormatSet;
@@ -121,9 +121,88 @@ struct Output {
     frame_pending: bool,
     direct: usize,
     needs_redraw: bool,
+    first_ui_retry: FirstUiRetry,
+}
+
+// Without a queued frame there may be no vblank or new client damage to
+// wake us up. Let the regular event loop pump retry the main screen. Keep
+// the deadline with the output so unplugging it also cancels the retry.
+#[derive(Default)]
+struct FirstUiRetry {
+    attempts: u32,
+    deadline: Option<Instant>,
+    warn_at: Option<(Instant, &'static str)>,
+    presented: bool,
+}
+
+impl FirstUiRetry {
+    fn schedule(&mut self, now: Instant) -> (u64, bool) {
+        let ms = match self.attempts {
+            0 => 16,
+            1 => 64,
+            2 => 192,
+            3 => 1000,
+            4 => 2000,
+            _ => 5000,
+        };
+        self.attempts = self.attempts.saturating_add(1);
+        self.deadline = Some(now + Duration::from_millis(ms));
+        // A persistent fault should stay visible without filling the log.
+        let report = self.attempts <= 6 || self.attempts.is_power_of_two();
+        (ms, report)
+    }
+
+    fn ready(&self, pending: bool, damaged: bool) -> bool {
+        !pending && (damaged || self.deadline.is_some_and(|t| Instant::now() >= t))
+    }
+
+    fn begin(&mut self) {
+        // An ordinary redraw can get here ahead of the deadline.
+        self.deadline = None;
+        self.warn_at = None;
+    }
+
+    fn queued(&mut self, screen_idx: usize, ui: bool) {
+        // The initial modeset can block a later UI redraw just like a UI flip.
+        if screen_idx == 0 && !self.presented {
+            let message = if ui {
+                "first UI flip pending for two seconds"
+            } else {
+                "initial flip pending for two seconds"
+            };
+            self.warn_at = Some((Instant::now() + Duration::from_secs(2), message));
+        }
+    }
+
+    fn pending_warning(&mut self) -> Option<&'static str> {
+        self.warn_at
+            .take_if(|(t, _)| Instant::now() >= *t)
+            .map(|(_, message)| message)
+    }
 }
 
 impl Output {
+    fn ready(&self) -> bool {
+        self.first_ui_retry
+            .ready(self.frame_pending, self.needs_redraw)
+    }
+
+    fn failed(&mut self, first_ui: bool, stage: &str, error: impl std::fmt::Display) {
+        if !first_ui {
+            log::error!("{stage}: {error}");
+            return;
+        }
+        // Rendering may already have consumed the damage before the flip failed.
+        self.surface.reset_buffer_ages();
+        let (ms, report) = self.first_ui_retry.schedule(Instant::now());
+        if report {
+            log::error!(
+                "{}: {stage}: {error}, first UI retry in {ms} ms",
+                self.connector
+            );
+        }
+    }
+
     fn physical(&self) -> (i32, i32) {
         let (w, h) = self.mode.size();
         (i32::from(w), i32::from(h))
@@ -710,6 +789,7 @@ fn light(
         frame_pending: false,
         direct: 0,
         needs_redraw: true,
+        first_ui_retry: FirstUiRetry::default(),
     };
     let (lw, lh) = output.logical();
     drm.outputs.push(output);
@@ -930,26 +1010,35 @@ fn vblank(state: &mut LiviState, crtc: crtc::Handle, metadata: Option<&DrmEventM
     let Some(output) = drm.outputs.iter_mut().find(|o| o.crtc == crtc) else {
         return;
     };
+    output.first_ui_retry.warn_at = None;
     match output.surface.frame_submitted() {
-        Ok(Some(Some(queue_us))) if !drm.first_ui_seen => {
+        Ok(Some(Some(queue_us))) => {
             let done_us = monotonic_us();
-            drm.first_ui_seen = true;
-            log::info!(
-                "{}",
-                ui_frame_marker(
-                    &output.connector,
-                    queue_us,
-                    metadata.map(|m| &m.time),
-                    done_us,
-                    std::env::var("INVOCATION_ID").ok().as_deref(),
-                )
-            );
+            output.first_ui_retry.presented = true;
+            if !drm.first_ui_seen {
+                drm.first_ui_seen = true;
+                log::info!(
+                    "{}",
+                    ui_frame_marker(
+                        &output.connector,
+                        queue_us,
+                        metadata.map(|m| &m.time),
+                        done_us,
+                        std::env::var("INVOCATION_ID").ok().as_deref(),
+                    )
+                );
+            }
         }
         Ok(_) => {}
-        Err(e) => log::error!("frame not submitted: {e}"),
+        // After a session resume the next frame may be submitted here.
+        Err(e) => output.failed(
+            output.screen_idx == 0 && !output.first_ui_retry.presented,
+            "frame not submitted",
+            e,
+        ),
     }
     output.frame_pending = false;
-    if output.needs_redraw {
+    if output.ready() {
         let idx = output.screen_idx;
         render(state, idx);
     }
@@ -964,14 +1053,21 @@ pub fn damage(state: &mut LiviState) {
 }
 
 pub fn pump(state: &mut LiviState) {
-    let Some(drm) = state.drm.as_ref() else {
+    let Some(drm) = state.drm.as_mut().filter(|d| d.active) else {
         return;
     };
     let due: Vec<usize> = drm
         .outputs
-        .iter()
-        .filter(|o| o.needs_redraw && !o.frame_pending)
-        .map(|o| o.screen_idx)
+        .iter_mut()
+        .filter_map(|o| {
+            // An accepted flip is still owned by the driver. Never submit over it.
+            if o.frame_pending
+                && let Some(message) = o.first_ui_retry.pending_warning()
+            {
+                log::warn!("{}: {message}", o.connector);
+            }
+            o.ready().then_some(o.screen_idx)
+        })
         .collect();
     for idx in due {
         render(state, idx);
@@ -983,7 +1079,7 @@ pub fn render(state: &mut LiviState, screen_idx: usize) {
         d.active
             && d.outputs
                 .iter()
-                .any(|o| o.screen_idx == screen_idx && !o.frame_pending && o.needs_redraw)
+                .any(|o| o.screen_idx == screen_idx && o.ready())
     });
     if !ready || state.renderer.is_none() {
         return;
@@ -1016,14 +1112,16 @@ pub fn render(state: &mut LiviState, screen_idx: usize) {
         return;
     };
     output.needs_redraw = false;
+    output.first_ui_retry.begin();
     let clear = parts.clear;
-    if screen_idx != 0 || drm.first_ui_seen {
+    if screen_idx != 0 || output.first_ui_retry.presented {
         parts.ui = 0..0;
     }
+    let first_ui = !parts.ui.is_empty();
     let (elements, ui) = match crate::render::calibrated(renderer, parts, output.logical()) {
         Ok(elements) => elements,
         Err(e) => {
-            log::error!("calibration failed: {e}");
+            output.failed(first_ui, "calibration failed", e);
             return;
         }
     };
@@ -1052,15 +1150,19 @@ pub fn render(state: &mut LiviState, screen_idx: usize) {
                 .iter()
                 .any(|e| frame.states.element_was_presented(e.id().clone()));
             match output.surface.queue_frame(measure.then(monotonic_us)) {
-                Ok(()) => true,
+                Ok(()) => {
+                    output.first_ui_retry.queued(screen_idx, measure);
+                    true
+                }
                 Err(e) => {
-                    log::error!("display flip: {e}");
+                    drop(frame);
+                    output.failed(measure, "display flip", e);
                     return;
                 }
             }
         }
         Err(e) => {
-            log::error!("render failed: {e}");
+            output.failed(first_ui, "render failed", e);
             return;
         }
     };
