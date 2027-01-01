@@ -364,7 +364,7 @@ document.querySelectorAll('input[type=file]').forEach(inp => {
 });
 
 // Firmware updates.
-const OTA_REPO = 'f-io/LIVI';
+const OTA_REPO = '__LIVI_OTA_REPO__';
 const OTA_FIRMWARE = 'https://livi.f-io.dev/firmware';
 const otaState = document.getElementById('ota-state');
 const otaNightly = document.getElementById('ota-nightly');
@@ -409,7 +409,7 @@ async function otaRelease() {
 
 const IMAGE = 'livi-image';
 function checkImage(rel) {
-  const asset = (rel.assets || []).find(a => a.name.endsWith(CAPS.flash.image));
+  const asset = (rel.assets || []).find(a => a.name.toLowerCase().endsWith(CAPS.flash.image));
   if (!asset) throw new Error(`${rel.name} carries no build for this machine`);
   const sha256 = (asset.digest || '').replace('sha256:', '');
   if (sha256 && sha256 === installed.sha256) {

@@ -4,6 +4,27 @@
 
 # LIVI – Linux In-Vehicle Infotainment
 
+## Raspberry Pi builds
+
+Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI)
+
+This fork maintains a [stable Linux ARM64 AppImage](https://github.com/annanm/LIVI/releases/latest) on `pi-stable`.
+On 31 December 2026 we modified [upstream 11.1.0](https://github.com/f-io/LIVI/releases/tag/v11.1.0)
+to use this release channel and recognize the published `.AppImage` filename on the phone page.
+Both the in-app updater and the phone page at `http://livi.local` check this fork on Linux ARM64.
+Leave **Nightly** off. LIVI Link firmware and other platforms keep their upstream defaults.
+
+Use the fork's AppImage to join this channel. The upstream installer below defaults to upstream releases
+and can replace custom kiosk settings. For a fresh installation from this checkout, set
+`LIVI_REPO=annanm/LIVI` and `LIVI_INSTALLER_BRANCH=pi-stable` in the installer's environment and choose **release**.
+On an existing upstream 11.0.0 Pi, launch once with `UPDATE_REPO=annanm/LIVI` to switch through the in-app updater.
+
+For maintainers, build `pi-stable` with only Linux ARM64 selected and **Publish nightly release** off.
+Use increasing three-part numeric versions. Tag the exact build commit and attach its AppImage to the matching release.
+Keep upstream tags separate from fork tags. Include the upstream version and any local changes in each release note.
+
+## Upstream project
+
 LIVI is an open-source Apple CarPlay and Android Auto head unit built in Rust with a Slint UI.
 
 It runs on Linux, Android, macOS, iOS and embedded boards. The video pipeline is zero-copy and hardware-accelerated, combined with low-latency audio processing. Multitouch, D-Pad and Rotary navigation are built in, and it works even on very small embedded and OEM displays.

@@ -44,6 +44,17 @@ pub enum UpdateAsk {
     Abort,
 }
 
+fn repo_for(os: &str, arch: &str) -> &'static str {
+    match (os, arch) {
+        ("linux", "aarch64") => "annanm/LIVI",
+        _ => "f-io/LIVI",
+    }
+}
+
+pub(crate) fn default_repo() -> &'static str {
+    repo_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
 fn feed_url(nightly: bool) -> String {
     if let Ok(feed) = std::env::var("UPDATE_FEED")
         && !feed.is_empty()
@@ -51,10 +62,11 @@ fn feed_url(nightly: bool) -> String {
         return feed;
     }
     let repo = std::env::var("UPDATE_REPO").ok().filter(|r| !r.is_empty());
-    let base = format!(
-        "https://api.github.com/repos/{}/releases",
-        repo.as_deref().unwrap_or("f-io/LIVI")
-    );
+    repo_feed(repo.as_deref().unwrap_or(default_repo()), nightly)
+}
+
+fn repo_feed(repo: &str, nightly: bool) -> String {
+    let base = format!("https://api.github.com/repos/{repo}/releases");
     if nightly {
         format!("{base}/tags/{NIGHTLY_TAG}")
     } else {
@@ -589,8 +601,17 @@ mod tests {
     }
 
     #[test]
-    fn the_channel_picks_the_feed() {
-        assert!(feed_url(false).ends_with("/releases/latest"));
-        assert!(feed_url(true).ends_with("/releases/tags/nightly"));
+    fn only_linux_arm64_uses_the_pi_releases() {
+        for (os, arch, expected) in [
+            ("linux", "aarch64", "annanm/LIVI"),
+            ("linux", "x86_64", "f-io/LIVI"),
+            ("android", "aarch64", "f-io/LIVI"),
+            ("macos", "aarch64", "f-io/LIVI"),
+        ] {
+            let repo = repo_for(os, arch);
+            let base = format!("https://api.github.com/repos/{expected}/releases");
+            assert_eq!(repo_feed(repo, false), format!("{base}/latest"));
+            assert_eq!(repo_feed(repo, true), format!("{base}/tags/nightly"));
+        }
     }
 }

@@ -29,7 +29,7 @@ use tokio::sync::{Mutex, OnceCell};
 
 use crate::resources::platform_dir;
 use crate::server::Core;
-use crate::update::{PACKAGE, UpdateAsk};
+use crate::update::{PACKAGE, UpdateAsk, default_repo};
 
 mod readings;
 
@@ -194,7 +194,11 @@ fn sum_of(file: &Path) -> std::io::Result<String> {
 async fn page() -> impl IntoResponse {
     (
         [(CACHE_CONTROL, "no-cache")],
-        Html(livi_web::page_for("LIVI", "livi.local")),
+        Html(livi_web::page_for_repo(
+            "LIVI",
+            "livi.local",
+            default_repo(),
+        )),
     )
 }
 
@@ -495,6 +499,7 @@ mod tests {
 
         let page = ask(&socket, "GET / HTTP/1.1", b"").await;
         assert!(page.starts_with("HTTP/1.1 200") && page.contains("livi.local"));
+        assert!(page.contains(&format!("const OTA_REPO = '{}';", default_repo())));
         let status = ask(&socket, "GET /api/status HTTP/1.1", b"").await;
         assert!(status.contains("\"mem\":"), "{status}");
 
