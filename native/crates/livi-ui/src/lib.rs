@@ -778,14 +778,24 @@ pub fn run(
         updates.into_iter().for_each(|u| apply(&ui, u));
     }
 
+    #[cfg(all(target_os = "linux", winit))]
+    let pulse = app::pulse_socket().map(Rc::new);
     let clock_timer = Timer::default();
     clock_timer.start(TimerMode::Repeated, Duration::from_secs(1), {
         let weak = weak.clone();
+        #[cfg(all(target_os = "linux", winit))]
+        let pulse = pulse.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_clock(clock::now_text().into());
                 clock::show(&ui.global::<DashState>());
                 secondary::tick_clock();
+                #[cfg(all(target_os = "linux", winit))]
+                if let Some(mut socket) = pulse.as_deref() {
+                    use std::io::Write;
+                    // The UI must never wait for the supervisor.
+                    let _ = socket.write(b".");
+                }
             }
         }
     });
@@ -856,7 +866,12 @@ pub fn run(
     if let Ok(path) = std::env::var("LIVI_UI_SNAPSHOT") {
         snapshot_later(weak.clone(), path);
     }
-    slint::run_event_loop_until_quit()?;
+    let result = slint::run_event_loop_until_quit();
+    #[cfg(all(target_os = "linux", winit))]
+    if let Some(socket) = pulse {
+        let _ = socket.shutdown(std::net::Shutdown::Write);
+    }
+    result?;
     let _ = ui.hide();
     Ok(())
 }

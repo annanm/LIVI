@@ -30,3 +30,6 @@ pub mod vss;
 pub const PROTOCOL: u32 = 12;
 
 pub const LIFELINE_ENV: &str = "LIVI_LIFELINE";
+
+/// Private to a supervised UI. Its stdin lifeline is a duplex Unix socket.
+pub const UI_PULSE_ENV: &str = "LIVI_UI_PULSE";

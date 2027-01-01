@@ -14,6 +14,25 @@ use serde_json::Value;
 
 use crate::core_process::{CoreProcess, RELAUNCH};
 
+#[cfg(all(target_os = "linux", winit))]
+pub(crate) fn pulse_socket() -> Option<UnixStream> {
+    if std::env::var(livi_core_proto::UI_PULSE_ENV).as_deref() != Ok("1")
+        || std::env::var(LIFELINE_ENV).as_deref() != Ok("1")
+        || std::env::var("LIVI_COMPOSITOR").as_deref() != Ok("1")
+    {
+        return None;
+    }
+    pulse_channel(std::io::stdin())
+}
+
+#[cfg(all(target_os = "linux", winit))]
+fn pulse_channel(lifeline: impl std::os::fd::AsFd) -> Option<UnixStream> {
+    let socket = UnixStream::from(lifeline.as_fd().try_clone_to_owned().ok()?);
+    socket.peer_addr().ok()?;
+    socket.set_nonblocking(true).ok()?;
+    Some(socket)
+}
+
 fn connect(
     started_by_core: bool,
     core: &mut Option<CoreProcess>,
@@ -87,4 +106,24 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(err.into());
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux", winit))]
+#[test]
+fn only_a_connected_lifeline_can_send_nonblocking_pulses() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+
+    assert!(pulse_channel(std::fs::File::open("/dev/null").unwrap()).is_none());
+    let (mut core, ui) = UnixStream::pair().unwrap();
+    let mut pulse = pulse_channel(&ui).unwrap();
+    // SAFETY: pulse owns this descriptor, and F_GETFL takes no argument.
+    let flags = unsafe { libc::fcntl(pulse.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0 && flags & libc::O_NONBLOCK != 0);
+    pulse.write_all(b".").unwrap();
+    let mut byte = [0];
+    core.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, *b".");
+    drop(pulse);
+    ui.peer_addr().unwrap();
 }

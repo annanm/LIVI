@@ -289,10 +289,15 @@ impl Services {
 
         let (host_ready, host_ready_rx) = watch::channel(compositor.is_none());
         let display = compositor.is_some().then(|| ctrl.ui());
-        let ui = res
-            .ui
-            .clone()
-            .map(|cmd| UiSupervisor::start(cmd, paths.socket(), display, quit.clone()));
+        let ui = res.ui.clone().map(|cmd| {
+            UiSupervisor::start(
+                cmd,
+                paths.socket(),
+                display,
+                quit.clone(),
+                Some(state.clone()),
+            )
+        });
         if ui.is_none() {
             println!("[core] running without a UI");
         }
@@ -434,6 +439,12 @@ impl Services {
             helper,
             compositor,
             ui,
+        }
+    }
+
+    pub fn disarm_ui_recovery(&mut self) {
+        if let Some(ui) = &mut self.ui {
+            ui.disarm();
         }
     }
 
