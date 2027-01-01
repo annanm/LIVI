@@ -6,7 +6,7 @@ This fork adds an opt-in Linux kiosk watchdog on 1 January 2027. It handles one 
 
 ## Trying it on a bench
 
-Use a matching core and UI built from this branch. Set `LIVI_UI_WATCHDOG=1` in the environment of the kiosk core and start the kiosk normally. Leave it unset to use the standard behavior. No additional service or writable state directory is needed.
+Use a matching [core, UI and compositor](bench.md#local-linux-checks) built from this branch. Set `LIVI_UI_WATCHDOG=1` in the environment of the kiosk core and start the kiosk normally. Leave it unset to use the standard behavior. No additional service or writable state directory is needed.
 
 On a systemd installation, keep the LIVI-managed unit intact. An administrator can put the following in a dedicated `/etc/systemd/system/livi-kiosk.service.d/ui-recovery.conf` drop-in.
 
@@ -22,6 +22,8 @@ The core must own the host (`LIVI_KIOSK=1`), launch the display compositor and s
 Use an isolated bench session with no connected phone. Check the power actions before testing. The stock kiosk power helper can shut down the computer on Quit and reboot it on Restart. A missing helper or a custom kiosk exit hook can change those outcomes.
 
 A normal idle dashboard can sit indefinitely without touch. In a disposable session, pausing the UI process for a few seconds and resuming it should leave its PID unchanged. A sustained stop after the clock has run should produce a single `UI clock stalled` line in the core log and a new UI process under the same core. Verify the new UI responds. Avoid injecting faults into a vehicle in use.
+
+With a keyboard attached, try a mapped navigation key before touching or clicking the replacement window. Check that it works just as it did before recovery. A pointer click can restore focus and hide a failure. If a separate dialog already holds keyboard focus, it should retain focus when the UI opens. Closing the focused dialog should return input to the main UI.
 
 ## What happens
 

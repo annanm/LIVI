@@ -64,13 +64,13 @@ To undo the trial, remove only the display drop-in you created, reload systemd a
 
 ## Local Linux checks
 
-Use the repository’s Linux build dependencies and stable Rust toolchain. Run `dprint check` from the repository root. From `native/`, use the [contribution checks](../CONTRIBUTING.md) and build the two binaries.
+Use the repository’s Linux build dependencies and stable Rust toolchain. Run `dprint check` from the repository root. From `native/`, use the [contribution checks](../CONTRIBUTING.md) and build the core, UI and compositor together.
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo build --locked --release -p livi-ui -p livi-compositor
+cargo build --locked --release -p livi-core -p livi-ui -p livi-compositor
 ```
 
 The offscreen UI test drives the real Slint component with synthetic touch and key events and a simulated clock. It checks that the panel intercepts scroll and navigation events, that a phone connection cancels the clock hold and that the test core receives no messages after its initial handshake. The compositor tests verify the marker format and clock handling. Actual display completion needs a DRM output. To inspect renders set `LIVI_BENCH_TEST_DIR` to an empty directory before running the UI tests. The System screenshot uses fixture data for peripheral detection.

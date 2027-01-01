@@ -11,7 +11,7 @@ use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
-use smithay::utils::{Point, Serial};
+use smithay::utils::{Point, SERIAL_COUNTER, Serial};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states, CompositorClientState,
@@ -303,10 +303,10 @@ impl XdgShellHandler for LiviState {
         if was == Kind::Video {
             log::info!("video plane '{}' gone", self.toplevels[idx].tag);
         }
-        let had_focus = self
+        let focused_keyboard = self
             .seat
             .get_keyboard()
-            .is_some_and(|k| k.current_focus().as_ref() == Some(surface.wl_surface()));
+            .filter(|k| k.current_focus().as_ref() == Some(surface.wl_surface()));
         self.toplevels.remove(idx);
         self.video_order.retain(|&i| i != idx);
         for i in self.video_order.iter_mut() {
@@ -318,8 +318,14 @@ impl XdgShellHandler for LiviState {
             log::info!("main UI toplevel gone -> shutting down");
             self.running = false;
         }
-        if had_focus && let Some(ui) = main_ui_surface(self) {
-            crate::input::focus_surface(self, &ui);
+        if let Some(keyboard) = focused_keyboard {
+            if let Some(ui) = main_ui_surface(self) {
+                crate::input::focus_surface(self, &ui);
+            } else {
+                // Smithay can retain the old surface while the core restarts the UI.
+                // Let the next window claim focus on its initial commit.
+                keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+            }
         }
         crate::host::damage_all(self);
     }
