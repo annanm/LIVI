@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 
 const SYS_DRM: &str = "/sys/class/drm";
 
-fn connected(card: &Path, name: &str) -> bool {
+fn connected(card: &Path, name: &str, read: impl FnOnce(PathBuf) -> io::Result<String>) -> bool {
     let Some(card) = card.file_name().and_then(|c| c.to_str()) else {
         return false;
     };
     let status = Path::new(SYS_DRM).join(format!("{card}-{name}/status"));
-    std::fs::read_to_string(status).is_ok_and(|s| s.trim() == "connected")
+    read(status).is_ok_and(|s| s.trim() == "connected")
 }
 
 fn connector(name: &str) -> bool {
@@ -41,14 +41,19 @@ pub(super) fn candidates(
 ) -> io::Result<Vec<PathBuf>> {
     let wait = budget(std::env::var("LIVI_DRM_WAIT_MS").ok().as_deref());
     let until = Instant::now() + wait;
-    select(main, scan, connected, || {
-        let remaining = until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return false;
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(50)));
-        true
-    })
+    select(
+        main,
+        scan,
+        |card, name| connected(card, name, std::fs::read_to_string),
+        || {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            true
+        },
+    )
 }
 
 // Only reorder cards already returned for this seat. Keep normal probe and
@@ -59,23 +64,39 @@ fn select(
     mut matches: impl FnMut(&Path, &str) -> bool,
     mut rescan: impl FnMut() -> bool,
 ) -> io::Result<Vec<PathBuf>> {
+    let started = Instant::now();
     let mut cards = scan()?;
-    let Some(main) = main.filter(|name| connector(name)) else {
+    let Some(main) = main.filter(|name| !name.is_empty()) else {
         return Ok(cards);
     };
+    if !connector(main) {
+        log::info!("invalid main connector name, using seat order");
+        return Ok(cards);
+    }
     loop {
         if let Some(index) = cards.iter().position(|path| matches(path, main)) {
             cards[..=index].rotate_right(1);
-            break;
+            log::info!(
+                "main connector {main}: prefer {} after {} ms",
+                cards[0].display(),
+                started.elapsed().as_millis()
+            );
+            return Ok(cards);
         }
         if !rescan() {
             break;
         }
         let Ok(next) = scan() else {
+            log::info!("main connector {main}: seat rescan failed, keeping previous list");
             break;
         };
         cards = next;
     }
+    log::info!(
+        "main connector {main}: no connected match after {} ms, using seat order (card count {})",
+        started.elapsed().as_millis(),
+        cards.len()
+    );
     Ok(cards)
 }
 
@@ -88,6 +109,26 @@ mod tests {
             .iter()
             .map(|n| Path::new("/dev/dri").join(n))
             .collect()
+    }
+
+    #[test]
+    fn status_lookup_needs_a_connected_port_on_this_card() {
+        let card = Path::new("/dev/dri/card8");
+        for (status, expected) in [
+            ("connected\n", true),
+            ("unknown\n", false),
+            ("disconnected\n", false),
+            ("", false),
+        ] {
+            let matched = connected(card, "DSI-1", |path| {
+                assert_eq!(path, Path::new("/sys/class/drm/card8-DSI-1/status"));
+                Ok(status.to_string())
+            });
+            assert_eq!(matched, expected);
+        }
+        assert!(!connected(card, "DSI-1", |_| Err(
+            io::ErrorKind::NotFound.into()
+        )));
     }
 
     #[test]
@@ -144,6 +185,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cards, list(&["card3"]));
+    }
+
+    #[test]
+    fn a_failed_rescan_keeps_the_last_successful_list() {
+        let mut scans = [
+            Ok(list(&["card0"])),
+            Ok(list(&["card3", "card1"])),
+            Err(io::Error::other("seat unavailable")),
+        ]
+        .into_iter();
+        let cards = select(
+            Some("DSI-1"),
+            || scans.next().unwrap(),
+            |_, _| false,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(cards, list(&["card3", "card1"]));
     }
 
     #[test]

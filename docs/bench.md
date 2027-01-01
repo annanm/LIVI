@@ -24,25 +24,43 @@ On direct DRM output, `compositor.log` records these microsecond timestamps from
 - `first-control` records the socket listener and first accepted client. The difference includes client retry and service dispatch time.
 - `first-ui-frame` records the successful attempt's queue timestamp, kernel display flip and completion callback. It travels with the submitted frame and counts presented UI elements on the main output. A video-only frame, a cursor or an initial blank modeset cannot qualify. A fully transparent GPU buffer can still count as a UI surface.
 
-If the first UI draw on the main output fails, the compositor schedules a redraw after 16, 64 and 192 ms on successive failures. It then waits one second, two seconds and finally five seconds between retries. New damage can prompt an earlier redraw. The first six failures are logged, then failures 8, 16, 32 and so on. A successful retry, session reactivation or output replacement resets the retry delay. The marker is emitted only once per compositor process.
+If the first UI draw on the main output fails, the compositor schedules a redraw after 16, 64 and 192 ms on successive failures. It then waits one second, two seconds and finally five seconds between retries. New damage can prompt an earlier redraw. The first six failures are logged, then failures 8, 16, 32 and so on. A successful retry, session reactivation or output replacement resets the retry delay. The marker is emitted only once per compositor process. The compositor watches for a new output's first UI frame even when it has already logged the process's only marker.
 
-Until the main output presents its first UI frame, the compositor warns once per accepted flip still pending after two seconds. It distinguishes an initial flip without visible UI from a flip carrying the UI. It leaves the flip in flight. Missing display devices and failed output setup require separate diagnosis. Exclude runs with retries or pending warnings from clean timing comparisons and retain their logs for reliability testing.
+Until the main output presents its first UI frame, the compositor warns once per accepted flip still pending after two seconds. It distinguishes an initial flip without visible UI from a flip carrying the UI. It leaves the flip in flight. Missing display devices and failed output setup require separate diagnosis. Keep every attempt in the reliability results. For a clean timing comparison, set aside launches that logged a `first UI retry` or pending warning before the marker. Later retries do not invalidate an earlier startup time.
 
-A failed redraw can leave a Wayland client waiting for its frame callback. After the first UI presentation on the main output, the compositor retries failed draws there on the same schedule. This covers UI, video and mixed scenes. Look for `redraw retry`. A later failure does not produce another first-frame marker. Other outputs keep their existing behavior.
+A failed redraw can leave a Wayland client waiting for its frame callback. After the first UI presentation on the current main output, the compositor retries failed draws there on the same schedule. This covers UI, video and mixed scenes. Look for `redraw retry`. A later failure does not produce another first-frame marker. Other outputs keep their existing behavior.
 
-A flip already accepted by the driver stays in flight. The two-second warning covers startup only. A queue call that blocks inside the driver also blocks the pending timer. A quiet log cannot rule out a slow mode set. Compare the control connection and first submission intervals as well.
+A flip already accepted by the driver stays in flight. The two-second warning applies until that output first presents UI. A queue call that blocks inside the driver also blocks the pending timer. A quiet log cannot rule out a slow mode set. Compare the control connection and first submission intervals as well.
 
 The systemd invocation identifies one service start. A compositor restart within that service can keep the same ID. Outside systemd the ID can be `-`. The core opens a fresh compositor log when it launches the compositor. Save the log before restarting LIVI. Check the service lifetime, UI launch count and output connector before comparing results.
 
-Use a kernel flip timestamp only when it is nonzero and lies between queue and callback. Keep the callback as a separate upper bound otherwise. The marker measures a display transaction. It does not measure panel light, a completed page layout, working touch or projection video.
+Compare elapsed time to `done_us` from a common starting point. For example, subtract the corresponding service's `ExecMainStartTimestampMonotonic` in microseconds to time kiosk startup. Keep `flip_us` separate. For a queue-to-flip interval require a nonzero timestamp between queue and callback. Preserve the raw value if it falls outside that window. The Pi 5 HDMI driver can report a time slightly after the callback. For example, [VC4](https://github.com/raspberrypi/linux/blob/5eafcb4f0fe5b158f2c91895d337cbe93bc55cdb/drivers/gpu/drm/vc4/vc4_crtc.c#L208-L225) can supply a negative scan position during vertical blanking. [Linux DRM](https://github.com/raspberrypi/linux/blob/5eafcb4f0fe5b158f2c91895d337cbe93bc55cdb/drivers/gpu/drm/drm_vblank.c#L793-L806) then estimates when active scanout will begin. That ordering alone does not invalidate a callback when the launch and queue times are consistent. The callback is no guarantee that pixels are visible. Measure first light, page content, touch and projection separately.
 
 ## Selecting the main display on Linux
 
 Direct DRM uses one graphics card. With an explicit main connector, LIVI checks the seat's cards for a connected port of that name in `/sys/class/drm` before opening them. For example, `DSI-1` may belong to a different card from `HDMI-A-1`. Automatic selection keeps the original probe order. If names repeat, the first connected match in seat order wins. Secondary screens must be on the selected card.
 
-For a panel that appears late, set `LIVI_DRM_WAIT_MS=500` in the process environment to allow up to half a second for the named port to report connected. The wait is off by default, requires a main connector and is capped at one second. LIVI rescans about every 50 ms and returns as soon as it finds the port. An absent port can cost the full wait. Detection time and display setup are additional. A missing match falls back to the normal probe order. There is no later switch between cards.
+Start with **Automatic**. Keep SSH available. Find the intended port under `/sys/class/drm`. For example, the port in `card2-DSI-1` is `DSI-1`. Check its `status` and `modes` files. The list in Settings only reflects the card LIVI already uses.
 
-Check the compositor's `displays on` log against the card that owns the connector. Verify rendering, touch and a cold start on the actual panel. A sysfs match does not establish EGL or buffer import support.
+A saved main connector takes priority over `LIVI_MAIN_CONNECTOR`. Choose Automatic first to clear it. This stores an empty string in `displayConnector.main`. For a one-start trial, pass the port name in the core's environment. On a managed systemd kiosk an administrator can instead create a separate `/etc/systemd/system/livi-kiosk.service.d/display-trial.conf` for testing. Replace the example name with the actual port.
+
+```ini
+[Service]
+Environment=LIVI_MAIN_CONNECTOR=DSI-1
+```
+
+If the card or port appears late, add `Environment=LIVI_DRM_WAIT_MS=500` under `[Service]`. This allows up to half a second for the named port to report connected. The wait is off by default, requires a main connector and is capped at one second. LIVI rescans about every 50 ms and stops as soon as it finds the port. An absent port can cost the full wait. Device discovery and display setup can take additional time. A missing match falls back to the normal probe order. There is no later switch between cards.
+
+Run `sudo systemctl daemon-reload` after changing the drop-in. Save the log and wait until the system is idle. Apply the change on the next boot or run `sudo systemctl stop livi-kiosk.service` followed by `sudo systemctl start livi-kiosk.service` from SSH. The managed unit can start a login prompt on stop.
+
+Look in the kiosk user's `compositor.log` beside `LIVI.log` (normally in `~/.config/LIVI/log/`).
+
+- `main connector` reports a preference, a fallback or a rejected name. Automatic selection skips the search. The elapsed time includes the first seat scan. On fallback the count refers to the last successful scan. Only a reported connection was checked. Opening the device, EGL setup and buffer import must still succeed.
+- `displays on` identifies the card chosen with a connected output. Compare `first-ui-frame` with the intended connector.
+- `no display connected yet, waiting on` means LIVI is waiting on the named card. If the panel appeared on a different card later, check the name and try the polling setting.
+- `cannot drive the display directly` means direct display initialization failed. Save the error and the preceding device messages.
+
+To undo the trial, remove only the display drop-in you created, reload systemd and use the same start procedure. For a saved choice on a migrated setup, restore the known working configuration with LIVI stopped or set `displayConnector.main` back to `""` before starting again. Verify rendering, touch and a cold start on the actual panel.
 
 ## Local Linux checks
 
