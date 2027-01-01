@@ -108,7 +108,7 @@ fn tap() -> io::Result<(File, String)> {
         return Err(io::Error::last_os_error());
     }
     let name = req.ifr_name.iter().take_while(|c| **c != 0);
-    Ok((file, name.map(|c| *c as u8 as char).collect()))
+    Ok((file, name.map(|c| char::from(c.to_ne_bytes()[0])).collect()))
 }
 
 pub fn attach(phone: String, frames: UnixDatagram) {
